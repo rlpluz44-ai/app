@@ -1,0 +1,260 @@
+import asyncio
+import logging
+import uuid
+from datetime import timedelta, timezone
+
+import dbx
+import market
+import neural
+from broker import BrokerError, broker_manager
+from models import AppConfig, NeuralModel, Signal, Trade, utcnow
+
+logger = logging.getLogger(__name__)
+
+TICK_SECONDS = 20
+_training = {"running": False, "progress": "inativo"}
+
+
+async def get_config() -> AppConfig:
+    doc = await dbx.db.config.find_one({"_id": "app"})
+    if not doc:
+        cfg = AppConfig()
+        await save_config(cfg)
+        return cfg
+    return AppConfig.from_mongo(doc)
+
+
+async def save_config(cfg: AppConfig) -> AppConfig:
+    cfg.updated_at = utcnow()
+    data = cfg.to_mongo()
+    data["_id"] = "app"
+    await dbx.db.config.update_one({"_id": "app"}, {"$set": data}, upsert=True)
+    return cfg
+
+
+async def settled_today_pl() -> float:
+    start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = await dbx.db.trades.aggregate(
+        [
+            {"$match": {"status": {"$in": ["won", "lost", "draw"]}, "closed_at": {"$gte": start}}},
+            {"$group": {"_id": None, "pl": {"$sum": "$profit"}}},
+        ]
+    ).to_list(1)
+    return float(rows[0]["pl"]) if rows else 0.0
+
+
+async def simulated_balance(cfg: AppConfig) -> float:
+    rows = await dbx.db.trades.aggregate(
+        [
+            {"$match": {"status": {"$in": ["won", "lost", "draw"]}, "broker": "simulated"}},
+            {"$group": {"_id": None, "pl": {"$sum": "$profit"}}},
+        ]
+    ).to_list(1)
+    return round(cfg.bankroll + (float(rows[0]["pl"]) if rows else 0.0), 2)
+
+
+async def risk_ok(cfg: AppConfig) -> tuple[bool, str]:
+    open_count = await dbx.db.trades.count_documents({"status": "open"})
+    if open_count >= cfg.max_open_trades:
+        return False, "limite de entradas simultâneas"
+    pl = await settled_today_pl()
+    if pl <= -abs(cfg.max_daily_loss):
+        return False, "perda máxima diária atingida"
+    if cfg.stake <= 0 or cfg.stake > cfg.bankroll:
+        return False, "valor de entrada inválido para a banca"
+    return True, ""
+
+
+async def open_trade(cfg: AppConfig, pair: str, direction: str, signal_id: str | None = None) -> Trade:
+    if broker_manager.connected:
+        order_id = await broker_manager.buy(pair, direction, cfg.stake, cfg.expiry_minutes)
+        broker_name, mode, entry_price = "iqoption", cfg.account_mode, None
+    else:
+        df = await market.get_candles(pair, cfg.timeframe)
+        snap = market.latest_snapshot(df, cfg.timeframe)
+        if not snap:
+            raise RuntimeError(f"Sem dados de preço para {pair}")
+        order_id, broker_name, mode, entry_price = None, "simulated", "SIMULATED", snap["price"]
+
+    trade = Trade(
+        trade_id=str(uuid.uuid4()),
+        signal_id=signal_id,
+        pair=pair,
+        direction=direction,
+        amount=cfg.stake,
+        broker=broker_name,
+        mode=mode,
+        payout=cfg.payout,
+        entry_price=entry_price,
+        order_id=order_id,
+        expires_at=utcnow() + timedelta(minutes=cfg.expiry_minutes),
+    )
+    await dbx.db.trades.insert_one(trade.to_mongo())
+    logger.info("entrada aberta %s %s %s US$%.2f (%s)", pair, direction, trade.trade_id[:8], cfg.stake, broker_name)
+    return trade
+
+
+async def settle_trade(trade_doc: dict, cfg: AppConfig):
+    trade = Trade.from_mongo(trade_doc)
+    if trade is None:
+        return
+    try:
+        if trade.broker == "iqoption":
+            profit = await broker_manager.result(trade.order_id)
+            status = "won" if profit > 0 else ("draw" if profit == 0 else "lost")
+            exit_price = None
+        else:
+            df = await market.get_candles(trade.pair, cfg.timeframe)
+            snap = market.latest_snapshot(df, cfg.timeframe)
+            if not snap:
+                return  # sem preço ainda; tenta no próximo ciclo
+            exit_price = snap["price"]
+            entry = trade.entry_price or exit_price
+            moved_up, moved_down = exit_price > entry, exit_price < entry
+            if (trade.direction == "CALL" and moved_up) or (trade.direction == "PUT" and moved_down):
+                status, profit = "won", round(trade.amount * trade.payout, 2)
+            elif exit_price == entry:
+                status, profit = "draw", 0.0
+            else:
+                status, profit = "lost", -trade.amount
+
+        await dbx.db.trades.update_one(
+            {"trade_id": trade.trade_id},
+            {"$set": {"status": status, "profit": profit, "exit_price": exit_price, "closed_at": utcnow()}},
+        )
+        logger.info("entrada liquidada %s: %s (US$%.2f)", trade.trade_id[:8], status, profit)
+    except Exception as exc:
+        logger.warning("liquidação %s falhou: %s", trade.trade_id[:8], exc)
+
+
+async def tick():
+    cfg = await get_config()
+    now = utcnow()
+
+    # 1) settle open trades whose expiry has passed
+    open_docs = await dbx.db.trades.find({"status": "open"}).to_list(50)
+    for doc in open_docs:
+        exp = doc.get("expires_at")
+        if not exp:
+            continue
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if now >= exp - timedelta(seconds=10):
+            await settle_trade(doc, cfg)
+
+    # 1.5) expire pending signals that were never executed
+    await dbx.db.signals.update_many(
+        {"status": "pending", "expires_at": {"$lt": now}},
+        {"$set": {"status": "expired"}},
+    )
+
+    # 2) generate fresh signals for each enabled pair
+    window_start = now - timedelta(minutes=cfg.expiry_minutes)
+    for pair in cfg.pairs:
+        recent = await dbx.db.signals.count_documents(
+            {
+                "pair": pair,
+                "created_at": {"$gte": window_start},
+                "status": {"$in": ["pending", "executed"]},
+            }
+        )
+        if recent:
+            continue
+        pred = await neural.predict(pair, cfg.timeframe)
+        if not pred:
+            continue
+
+        signal = Signal(
+            signal_id=str(uuid.uuid4()),
+            pair=pair,
+            direction=pred["direction"],
+            confidence=round(pred["confidence"], 4),
+            price=pred["price"],
+            indicators=pred["indicators"],
+            expires_at=now + timedelta(minutes=cfg.expiry_minutes),
+        )
+        await dbx.db.signals.insert_one(signal.to_mongo())
+        logger.info("sinal %s %s conf=%.1f%%", pair, pred["direction"], pred["confidence"] * 100)
+
+        if not cfg.auto_trade:
+            continue
+        ok, _reason = await risk_ok(cfg)
+        if not ok:
+            await dbx.db.signals.update_one(
+                {"signal_id": signal.signal_id}, {"$set": {"status": "no_trade"}}
+            )
+            continue
+        try:
+            trade = await open_trade(cfg, pair, pred["direction"], signal_id=signal.signal_id)
+            await dbx.db.signals.update_one(
+                {"signal_id": signal.signal_id},
+                {"$set": {"status": "executed", "trade_id": trade.trade_id}},
+            )
+        except (BrokerError, RuntimeError) as exc:
+            logger.warning("auto-execução falhou: %s", exc)
+
+
+async def train_all(pairs: list[str], timeframe: str):
+    if _training["running"]:
+        return
+    _training.update(running=True, progress="iniciando")
+    try:
+        for i, pair in enumerate(pairs):
+            _training["progress"] = f"treinando {pair} ({i + 1}/{len(pairs)})"
+            try:
+                res = await neural.train_pair(pair, timeframe)
+                model = NeuralModel(
+                    key=f"{pair}_{timeframe}",
+                    pair=pair,
+                    timeframe=timeframe,
+                    accuracy=res["accuracy"],
+                    samples=res["samples"],
+                )
+                await dbx.db.neural_models.update_one(
+                    {"key": model.key}, {"$set": model.to_mongo()}, upsert=True
+                )
+                logger.info("modelo %s treinado: acc=%.1f%%", model.key, res["accuracy"] * 100)
+            except Exception as exc:
+                logger.warning("treino %s falhou: %s", pair, exc)
+        _training["progress"] = "concluído"
+    finally:
+        _training["running"] = False
+
+
+def start_training(pairs: list[str], timeframe: str) -> bool:
+    if _training["running"]:
+        return False
+    asyncio.create_task(train_all(pairs, timeframe))
+    return True
+
+
+async def maybe_autotrain():
+    count = await dbx.db.neural_models.count_documents({})
+    if count == 0:
+        cfg = await get_config()
+        start_training(cfg.pairs, cfg.timeframe)
+
+
+async def engine_loop():
+    logger.info("motor neural iniciado (ciclo de %ss)", TICK_SECONDS)
+    try:
+        await maybe_autotrain()
+    except Exception:
+        logger.exception("auto-treino inicial falhou")
+    while True:
+        try:
+            await tick()
+        except Exception:
+            logger.exception("ciclo do motor falhou")
+        await asyncio.sleep(TICK_SECONDS)
+
+
+def start(app) -> None:
+    if not hasattr(app.state, "engine_task"):
+        app.state.engine_task = asyncio.create_task(engine_loop())
+
+
+def stop(app) -> None:
+    task = getattr(app.state, "engine_task", None)
+    if task:
+        task.cancel()

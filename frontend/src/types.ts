@@ -1,0 +1,93 @@
+export type Direction = "CALL" | "PUT";
+
+export interface AppConfig {
+  auto_trade: boolean;
+  bankroll: number;
+  stake: number;
+  payout: number;
+  max_daily_loss: number;
+  max_open_trades: number;
+  expiry_minutes: number;
+  min_confidence: number;
+  pairs: string[];
+  timeframe: string;
+  account_mode: "PRACTICE" | "REAL";
+  broker_email: string | null;
+  updated_at: string;
+}
+
+export interface Signal {
+  signal_id: string;
+  pair: string;
+  direction: Direction;
+  confidence: number;
+  price: number;
+  indicators: Record<string, number | string>;
+  status: "pending" | "executed" | "expired" | "no_trade";
+  trade_id: string | null;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface Trade {
+  trade_id: string;
+  signal_id: string | null;
+  pair: string;
+  direction: Direction;
+  amount: number;
+  broker: "simulated" | "iqoption";
+  mode: string;
+  status: "open" | "won" | "lost" | "draw" | "error";
+  payout: number;
+  entry_price: number | null;
+  exit_price: number | null;
+  profit: number | null;
+  order_id: string | null;
+  opened_at: string;
+  expires_at: string;
+  closed_at: string | null;
+}
+
+export interface NeuralModelInfo {
+  key: string;
+  pair: string;
+  timeframe: string;
+  accuracy: number;
+  samples: number;
+  trained_at: string;
+}
+
+export interface NeuralStatus {
+  models: NeuralModelInfo[];
+  training: boolean;
+  progress: string;
+}
+
+export interface BrokerStatus {
+  connected: boolean;
+  broker: string;
+  email: string | null;
+  mode: string;
+  balance: number | null;
+  simulated_balance: number;
+  last_error: string | null;
+}
+
+export interface Quote {
+  price: number | null;
+  change_pct: number | null;
+  fresh: boolean;
+}
+
+export interface Stats {
+  balance: number;
+  simulated: boolean;
+  daily_pl: number;
+  win_rate: number;
+  wins: number;
+  losses: number;
+  total: number;
+  open_trades: number;
+  equity_curve: number[];
+  recent_trades: Trade[];
+}

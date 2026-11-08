@@ -1,0 +1,139 @@
+{
+  "app_name": "NeuroTrade AI",
+  "personality": "7 Dark-First Utility DARK",
+  "personality_one_liner": "A precision-engineered automated trading terminal with neural network signals and lightning-fast broker execution.",
+  "color": {
+    "surface": "#0C0F14",
+    "onSurface": "#F0F2F5",
+    "surfaceSecondary": "#141820",
+    "onSurfaceSecondary": "#C5CBD3",
+    "surfaceTertiary": "#1C222D",
+    "onSurfaceTertiary": "#8F98A8",
+    "surfaceInverse": "#FFFFFF",
+    "onSurfaceInverse": "#0C0F14",
+    "brand": "#E05A2B",
+    "brandPrimary": "#E05A2B",
+    "onBrandPrimary": "#FFFFFF",
+    "brandSecondary": "#C74B1F",
+    "onBrandSecondary": "#FFFFFF",
+    "brandTertiary": "rgba(224, 90, 43, 0.15)",
+    "onBrandTertiary": "#E05A2B",
+    "success": "#10B981",
+    "onSuccess": "#FFFFFF",
+    "warning": "#F59E0B",
+    "onWarning": "#0C0F14",
+    "error": "#EF4444",
+    "onError": "#FFFFFF",
+    "info": "#3B82F6",
+    "onInfo": "#FFFFFF",
+    "border": "#222B38",
+    "borderStrong": "#E05A2B",
+    "divider": "#19212D",
+    "muted": "#7A8599",
+    "onBrand": "#FFFFFF"
+  },
+  "typography": {
+    "displayFontFamily": "Barlow Condensed",
+    "textFontFamily": "Satoshi",
+    "scale": {
+      "sm": 12,
+      "base": 14,
+      "lg": 16,
+      "xl": 20,
+      "2xl": 24
+    }
+  },
+  "spacing": {
+    "rule": "Generous vertical breathing room with tactile component spacing, compact metric cards, and sticky bottom execution rails.",
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+    "2xl": 32,
+    "3xl": 48
+  },
+  "radius_tokens": {
+    "sm": 6,
+    "md": 12,
+    "lg": 20,
+    "pill": 999
+  },
+  "shadow_tier": 0,
+  "navigation": "bottom_tabs",
+  "icon_set": "MaterialCommunityIcons",
+  "glassmorphism": {
+    "enabled": false,
+    "do's": [
+      "Use solid dark obsidian surfaces with hairline borders for maximum contrast during live trading."
+    ],
+    "dont's": [
+      "Never use heavy glass blur or bright pastel overlays that reduce glanceability of fast-moving financial data."
+    ]
+  },
+  "platform_libraries": {
+    "glass": {
+      "ios": "expo-blur",
+      "android": "expo-blur",
+      "low_end_android_fallback": "solid surfaceSecondary"
+    },
+    "image": "expo-image",
+    "blur": "expo-blur",
+    "bottom_sheet": "@gorhom/bottom-sheet",
+    "animation": "react-native-reanimated",
+    "gesture": "react-native-gesture-handler"
+  },
+  "screens": [
+    {
+      "name": "Dashboard",
+      "purpose": "Monitor live bankroll, daily P/L, neural network model accuracy, and quick broker connection status in 100% Brazilian Portuguese.",
+      "states": {
+        "loading": "Carregando métricas da banca e conexões neurais...",
+        "empty": "Nenhuma atividade recente na banca. Conecte sua corretora para iniciar.",
+        "error": "Falha ao sincronizar dados com a corretora. Toque para tentar novamente."
+      },
+      "layout": "Top status bar with live Broker status pill, oversized Bankroll & P/L card with currency formatting, AI Auto-Trade toggle switch, active Neural Signals carousel, and quick manual trade execution tray."
+    },
+    {
+      "name": "Neural Signals",
+      "purpose": "Display real-time AI-generated Forex trading signals (CALL/PUT) with confidence scores, technical indicator breakdown (RSI, MACD), and one-tap broker execution.",
+      "states": {
+        "loading": "Analisando pares Forex com rede neural...",
+        "empty": "Nenhum sinal neural de alta acurácia no momento. Aguardando oscilação de mercado.",
+        "error": "Erro ao carregar sinais de IA. Verifique sua conexão."
+      },
+      "layout": "Categorized filter pills (Todos, Alta Confiança >85%, EUR/USD, GBP/USD), vertical card stream with confidence percentage bars, technical indicator tags, and sticky 'Executar na Corretora' action."
+    },
+    {
+      "name": "Broker & Bankroll",
+      "purpose": "Configure broker API credentials (IQ Option / MetaTrader), real/demo account toggle, bankroll balance, per-entry stake amount, and risk management limits.",
+      "states": {
+        "loading": "Conectando à corretora...",
+        "empty": "Nenhuma conta vinculada. Insira suas credenciais abaixo.",
+        "error": "Credenciais inválidas ou erro de autenticação na corretora."
+      },
+      "layout": "Segmented demo/real account switcher, bankroll input fields with currency formatting, risk management sliders for max daily loss and max entries, and broker API status indicator."
+    },
+    {
+      "name": "History & Backtest",
+      "purpose": "Review executed trades (Win/Loss records with P/L breakdown) and neural network backtest performance charts.",
+      "states": {
+        "loading": "Carregando histórico de ordens...",
+        "empty": "Nenhuma operação realizada hoje. Suas entradas aparecerão aqui.",
+        "error": "Não foi possível carregar o histórico de negociações."
+      },
+      "layout": "Segmented tab (Histórico vs. Backtest IA), summary win-rate pill cards, scrollable list of trades with green/red indicator badges, and timestamps."
+    }
+  ],
+  "images": {
+    "broker_logo": {
+      "url": "https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=400&q=80",
+      "alt": "Trading terminal background"
+    },
+    "neural_bg": {
+      "url": "https://images.unsplash.com/photo-1639762681485-074b7f938ba0?w=800&q=80",
+      "alt": "Neural network abstract matrix"
+    }
+  },
+  "instructions_to_main_agent": "Build a complete, fully functional React Native Expo mobile app in 100% Brazilian Portuguese named 'NeuroTrade AI'. It is a dark-first automated trading assistant connected to IQ Option / broker APIs with neural network signals. The app features: 1) Dashboard with bankroll balance, daily P/L, auto-trade toggle, and quick broker connection status; 2) Neural Signals screen showing real-time CALL/PUT signals with confidence % and indicator breakdowns (RSI, MACD); 3) Broker & Bankroll configuration screen where users can set bankroll amount, per-entry stake, demo/real mode, and risk management limits; 4) History & Backtest screen tracking wins/losses and AI accuracy. Use Dark-First Utility palette (#0C0F14 obsidian background, #E05A2B warm ember brand accent, #10B981 green win, #EF4444 red loss), Barlow Condensed & Satoshi fonts, MaterialCommunityIcons, and zero emojii in system UI. All screens must be fully interactive with state management."
+}

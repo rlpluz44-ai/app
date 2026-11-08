@@ -1,0 +1,393 @@
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
+import dayjs from "dayjs";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { apiGet, apiPost, apiPut } from "@/src/api";
+import { useToast } from "@/src/components/toast";
+import { Button, Card, Chip, SectionTitle } from "@/src/components/ui";
+import { usesNativeTabs } from "@/src/navigation";
+import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
+import type { AppConfig, BrokerStatus } from "@/src/types";
+import { maskEmail, money } from "@/src/utils/format";
+
+const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
+const EXPIRY_OPTIONS = [1, 3, 5, 15];
+const CONFIDENCE_OPTIONS = [0.55, 0.6, 0.65, 0.7];
+
+function num(s: string): number {
+  return parseFloat(s.replace(",", "."));
+}
+
+export default function AjustesScreen() {
+  const { colors } = useTheme();
+  const styles = useStyles();
+  const insets = useSafeAreaInsets();
+  const toast = useToast();
+  const qc = useQueryClient();
+
+  const configQ = useQuery({ queryKey: ["config"], queryFn: () => apiGet<AppConfig>("/config") });
+  const brokerQ = useQuery({
+    queryKey: ["broker"],
+    queryFn: () => apiGet<BrokerStatus>("/broker/status"),
+    refetchInterval: 15000,
+  });
+
+  const cfg = configQ.data;
+  const broker = brokerQ.data;
+
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [bankroll, setBankroll] = useState("");
+  const [stake, setStake] = useState("");
+  const [maxLoss, setMaxLoss] = useState("");
+
+  useEffect(() => {
+    if (!cfg) return;
+    setBankroll(String(cfg.bankroll));
+    setStake(String(cfg.stake));
+    setMaxLoss(String(cfg.max_daily_loss));
+  }, [cfg]);
+
+  const updateConfig = useMutation({
+    mutationFn: (patch: Partial<AppConfig>) => apiPut<AppConfig>("/config", patch),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["config"] }),
+    onError: (e: Error) => toast.show(e.message, "error"),
+  });
+
+  const connectMut = useMutation({
+    mutationFn: () =>
+      apiPost<{ connected: boolean }>("/broker/connect", {
+        email: email.trim(),
+        password,
+        mode: cfg?.account_mode ?? "PRACTICE",
+      }),
+    onSuccess: () => {
+      setPassword("");
+      toast.show("Conectado à IQ Option com sucesso", "success");
+      qc.invalidateQueries({ queryKey: ["broker"] });
+      qc.invalidateQueries({ queryKey: ["config"] });
+    },
+    onError: (e: Error) => toast.show(e.message, "error"),
+  });
+
+  const disconnectMut = useMutation({
+    mutationFn: () => apiPost("/broker/disconnect"),
+    onSuccess: () => {
+      toast.show("Corretora desconectada", "info");
+      qc.invalidateQueries({ queryKey: ["broker"] });
+    },
+    onError: (e: Error) => toast.show(e.message, "error"),
+  });
+
+  const saveValues = () => {
+    const b = num(bankroll);
+    const s = num(stake);
+    const m = num(maxLoss);
+    if (!Number.isFinite(b) || !Number.isFinite(s) || !Number.isFinite(m)) {
+      toast.show("Preencha valores numéricos válidos", "error");
+      return;
+    }
+    updateConfig.mutate({ bankroll: b, stake: s, max_daily_loss: m });
+    toast.show("Valores salvos", "success");
+  };
+
+  const togglePair = (p: string) => {
+    const current = cfg?.pairs ?? [];
+    const next = current.includes(p) ? current.filter((x) => x !== p) : [...current, p];
+    if (!next.length) {
+      toast.show("Selecione pelo menos um par", "error");
+      return;
+    }
+    updateConfig.mutate({ pairs: next });
+  };
+
+  const connected = !!broker?.connected;
+  const bottomPad = (usesNativeTabs ? insets.bottom : 0) + spacing.xxxl;
+
+  return (
+    <View style={styles.screen}>
+      <KeyboardAwareScrollView
+        bottomOffset={16}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{
+          paddingTop: insets.top + spacing.md,
+          paddingBottom: bottomPad,
+          paddingHorizontal: spacing.lg,
+        }}
+        showsVerticalScrollIndicator={false}
+      >
+        <Text style={styles.title}>Ajustes</Text>
+        <Text style={styles.subtitle}>Corretora, banca e gestão de risco</Text>
+
+        {/* Corretora */}
+        <SectionTitle title="Corretora · IQ Option" />
+        <Card>
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.cardTitle}>{connected ? `Conectado · ${maskEmail(broker?.email)}` : "Não conectado"}</Text>
+              <Text style={[styles.sub, connected && { color: colors.success }]} testID="broker-status-text">
+                {connected
+                  ? broker?.mode === "REAL"
+                    ? "Conta REAL ativa — entradas com dinheiro real"
+                    : "Conta DEMO ativa — entradas em dinheiro de prática"
+                  : (broker?.last_error ?? "Operando no modo simulado com preço real do mercado")}
+              </Text>
+            </View>
+            <View style={[styles.statusDot, { backgroundColor: connected ? colors.success : colors.muted }]} />
+          </View>
+
+          {connected && broker?.balance != null && (
+            <View style={styles.balanceRow} testID="broker-balance-row">
+              <Text style={styles.sub}>SALDO NA CORRETORA</Text>
+              <Text style={styles.balanceValue}>{money(broker.balance)}</Text>
+            </View>
+          )}
+
+          <View style={styles.segment}>
+            <Pressable
+              testID="mode-demo-button"
+              onPress={() => updateConfig.mutate({ account_mode: "PRACTICE" })}
+              style={[styles.segmentBtn, { backgroundColor: cfg?.account_mode === "PRACTICE" ? colors.brandPrimary : colors.surfaceTertiary }]}
+            >
+              <Text style={[styles.segmentText, { color: cfg?.account_mode === "PRACTICE" ? colors.onBrandPrimary : colors.onSurfaceTertiary }]}>
+                CONTA DEMO
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="mode-real-button"
+              onPress={() => updateConfig.mutate({ account_mode: "REAL" })}
+              style={[styles.segmentBtn, { backgroundColor: cfg?.account_mode === "REAL" ? colors.error : colors.surfaceTertiary }]}
+            >
+              <Text style={[styles.segmentText, { color: cfg?.account_mode === "REAL" ? colors.onError : colors.onSurfaceTertiary }]}>
+                CONTA REAL
+              </Text>
+            </Pressable>
+          </View>
+
+          {!connected ? (
+            <View style={{ gap: spacing.sm, marginTop: spacing.md }}>
+              <TextInput
+                testID="broker-email-input"
+                style={styles.input}
+                placeholder="E-mail da IQ Option"
+                placeholderTextColor={colors.muted}
+                autoCapitalize="none"
+                keyboardType="email-address"
+                value={email}
+                onChangeText={setEmail}
+              />
+              <TextInput
+                testID="broker-password-input"
+                style={styles.input}
+                placeholder="Senha"
+                placeholderTextColor={colors.muted}
+                secureTextEntry
+                value={password}
+                onChangeText={setPassword}
+              />
+              <Button
+                title="Conectar corretora"
+                testID="broker-connect-button"
+                loading={connectMut.isPending}
+                disabled={!email || !password}
+                onPress={() => connectMut.mutate()}
+              />
+              <Text style={styles.hint}>
+                Sem conexão, os sinais rodam no modo simulado com o preço real do mercado. Suas credenciais ficam
+                somente em memória no servidor.
+              </Text>
+            </View>
+          ) : (
+            <Button
+              title="Desconectar"
+              variant="ghost"
+              testID="broker-disconnect-button"
+              loading={disconnectMut.isPending}
+              onPress={() => disconnectMut.mutate()}
+              style={{ marginTop: spacing.md }}
+            />
+          )}
+        </Card>
+
+        {/* Banca e entradas */}
+        <SectionTitle title="Banca e entradas" />
+        <Card>
+          <View style={{ flexDirection: "row", gap: spacing.sm }}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.sub}>BANCA (US$)</Text>
+              <TextInput
+                testID="bankroll-input"
+                style={[styles.input, { marginTop: 4 }]}
+                keyboardType="numeric"
+                value={bankroll}
+                onChangeText={setBankroll}
+                placeholder="200"
+                placeholderTextColor={colors.muted}
+              />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.sub}>VALOR DA ENTRADA (US$)</Text>
+              <TextInput
+                testID="stake-input"
+                style={[styles.input, { marginTop: 4 }]}
+                keyboardType="numeric"
+                value={stake}
+                onChangeText={setStake}
+                placeholder="5"
+                placeholderTextColor={colors.muted}
+              />
+            </View>
+          </View>
+          <Text style={styles.hint}>
+            Retorno estimado por acerto: {Math.round((cfg?.payout ?? 0.85) * 100)}% do valor da entrada.
+          </Text>
+          <Button title="Salvar valores" testID="save-values-button" loading={updateConfig.isPending} onPress={saveValues} style={{ marginTop: spacing.md }} />
+        </Card>
+
+        {/* Gestão de risco */}
+        <SectionTitle title="Gestão de risco" />
+        <Card>
+          <View style={{ flexDirection: "row", gap: spacing.sm }}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.sub}>PERDA MÁXIMA DIÁRIA (US$)</Text>
+              <TextInput
+                testID="max-loss-input"
+                style={[styles.input, { marginTop: 4 }]}
+                keyboardType="numeric"
+                value={maxLoss}
+                onChangeText={setMaxLoss}
+                placeholder="40"
+                placeholderTextColor={colors.muted}
+              />
+            </View>
+            <View style={styles.stepper}>
+              <Text style={styles.sub}>MÁX. ENTRADAS</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: 4 }}>
+                <Pressable
+                  testID="max-trades-minus"
+                  onPress={() => updateConfig.mutate({ max_open_trades: Math.max(1, (cfg?.max_open_trades ?? 3) - 1) })}
+                  style={[styles.stepBtn, { borderColor: colors.border }]}
+                >
+                  <Text style={styles.stepText}>−</Text>
+                </Pressable>
+                <Text style={styles.stepValue} testID="max-trades-value">
+                  {cfg?.max_open_trades ?? 3}
+                </Text>
+                <Pressable
+                  testID="max-trades-plus"
+                  onPress={() => updateConfig.mutate({ max_open_trades: Math.min(10, (cfg?.max_open_trades ?? 3) + 1) })}
+                  style={[styles.stepBtn, { borderColor: colors.border }]}
+                >
+                  <Text style={styles.stepText}>+</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+
+          <Text style={styles.sub}>EXPIRAÇÃO DA ENTRADA</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
+            {EXPIRY_OPTIONS.map((m) => (
+              <Chip
+                key={m}
+                testID={`expiry-chip-${m}`}
+                label={`${m} min`}
+                active={cfg?.expiry_minutes === m}
+                onPress={() => updateConfig.mutate({ expiry_minutes: m })}
+              />
+            ))}
+          </ScrollView>
+
+          <Text style={styles.sub}>CONFIANÇA MÍNIMA DA IA</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
+            {CONFIDENCE_OPTIONS.map((c) => (
+              <Chip
+                key={c}
+                testID={`confidence-chip-${Math.round(c * 100)}`}
+                label={`${Math.round(c * 100)}%`}
+                active={cfg?.min_confidence === c}
+                onPress={() => updateConfig.mutate({ min_confidence: c })}
+              />
+            ))}
+          </ScrollView>
+        </Card>
+
+        {/* Pares operados */}
+        <SectionTitle title="Pares operados" />
+        <Card>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm }}>
+            {PAIR_LIST.map((p) => (
+              <Chip
+                key={p}
+                testID={`pair-chip-${p}`}
+                label={p}
+                active={cfg?.pairs?.includes(p)}
+                onPress={() => togglePair(p)}
+              />
+            ))}
+          </ScrollView>
+          <Text style={styles.hint}>
+            A IA monitora apenas os pares selecionados. Timeframe atual: velas de {cfg?.timeframe ?? "5m"}.
+          </Text>
+        </Card>
+
+        {/* Aviso */}
+        <Card style={{ marginTop: spacing.lg, borderColor: colors.border }}>
+          <View style={{ flexDirection: "row", gap: spacing.sm, alignItems: "flex-start" }}>
+            <MaterialDesignIcons name="information-outline" size={16} color={colors.warning} />
+            <Text style={styles.hint}>
+              AVISO DE RISCO — Operar no mercado financeiro com dinheiro real envolve risco de perda. A IA aumenta a
+              probabilidade de acerto, mas não garante lucro. Última atualização:{" "}
+              {cfg ? dayjs(cfg.updated_at).format("DD/MM HH:mm") : "--"}.
+            </Text>
+          </View>
+        </Card>
+      </KeyboardAwareScrollView>
+    </View>
+  );
+}
+
+const useStyles = makeStyles((colors) => ({
+  screen: { flex: 1, backgroundColor: colors.surface },
+  title: { color: colors.onSurface, fontSize: 22, fontWeight: "900" },
+  subtitle: { color: colors.muted, fontSize: 12, marginTop: 2, marginBottom: spacing.sm },
+  cardTitle: { color: colors.onSurface, fontSize: 15, fontWeight: "700" },
+  sub: { color: colors.onSurfaceTertiary, fontSize: 11, fontWeight: "700", letterSpacing: 0.6 },
+  statusDot: { width: 10, height: 10, borderRadius: 5 },
+  balanceRow: {
+    marginTop: spacing.md,
+    backgroundColor: colors.surfaceTertiary,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    gap: 2,
+  },
+  balanceValue: { color: colors.onSurface, fontSize: 22, fontWeight: "900" },
+  segment: { flexDirection: "row", gap: spacing.sm, marginTop: spacing.md },
+  segmentBtn: { flex: 1, height: 44, borderRadius: radius.md, alignItems: "center", justifyContent: "center" },
+  segmentText: { fontSize: 12, fontWeight: "800", letterSpacing: 0.6 },
+  input: {
+    height: 48,
+    backgroundColor: colors.surfaceTertiary,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    color: colors.onSurface,
+    fontSize: 15,
+  },
+  hint: { color: colors.muted, fontSize: 11, marginTop: spacing.sm, lineHeight: 16 },
+  stepper: { flex: 1 },
+  stepBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stepText: { color: colors.onSurface, fontSize: 18, fontWeight: "800" },
+  stepValue: { color: colors.onSurface, fontSize: 18, fontWeight: "900", minWidth: 24, textAlign: "center" },
+}));

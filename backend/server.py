@@ -1,0 +1,324 @@
+import asyncio
+import logging
+from contextlib import suppress
+from datetime import datetime
+from typing import List, Optional
+
+import dbx
+import engine
+import market
+from broker import BrokerError, broker_manager
+from fastapi import APIRouter, FastAPI, HTTPException, Query
+from models import AppConfig
+from pydantic import BaseModel, Field
+from pymongo import ASCENDING, DESCENDING, IndexModel
+from starlette.middleware.cors import CORSMiddleware
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
+
+INDEXES: dict[str, list[IndexModel]] = {
+    "signals": [
+        IndexModel([("created_at", DESCENDING)], name="created_at_desc"),
+        IndexModel([("pair", ASCENDING)], name="pair"),
+    ],
+    "trades": [
+        IndexModel([("trade_id", ASCENDING)], name="trade_id", unique=True),
+        IndexModel([("status", ASCENDING)], name="status"),
+        IndexModel([("opened_at", DESCENDING)], name="opened_at_desc"),
+    ],
+    "neural_models": [
+        IndexModel([("key", ASCENDING)], name="key", unique=True),
+    ],
+}
+
+
+async def ensure_indexes() -> None:
+    for collection, models in INDEXES.items():
+        for model in models:
+            try:
+                await dbx.db[collection].create_indexes([model])
+            except Exception as exc:
+                logger.error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
+
+
+app = FastAPI()
+api_router = APIRouter(prefix="/api")
+
+
+@app.get("/health", include_in_schema=False)
+@app.head("/health", include_in_schema=False)
+async def health():
+    return {"status": "ok"}
+
+
+# ---------------------------- request models ----------------------------
+
+
+class ConfigUpdate(BaseModel):
+    auto_trade: Optional[bool] = None
+    bankroll: Optional[float] = Field(default=None, gt=0)
+    stake: Optional[float] = Field(default=None, gt=0)
+    payout: Optional[float] = Field(default=None, ge=0.5, le=0.98)
+    max_daily_loss: Optional[float] = Field(default=None, ge=0.5, le=0.98)
+    max_open_trades: Optional[int] = Field(default=None, ge=1, le=10)
+    expiry_minutes: Optional[int] = None
+    min_confidence: Optional[float] = Field(default=None, ge=0.5, le=0.75)
+    pairs: Optional[List[str]] = None
+    timeframe: Optional[str] = None
+    account_mode: Optional[str] = None
+
+
+class BrokerConnect(BaseModel):
+    email: str
+    password: str
+    mode: str = "PRACTICE"
+
+
+class ManualTrade(BaseModel):
+    pair: str
+    direction: str
+
+
+def config_out(cfg: AppConfig) -> dict:
+    return cfg.model_dump(exclude={"id"})
+
+
+# ---------------------------- config ----------------------------
+
+
+@api_router.get("/config")
+async def get_config_route():
+    cfg = await engine.get_config()
+    return config_out(cfg)
+
+
+@api_router.put("/config")
+async def update_config_route(patch: ConfigUpdate):
+    cfg = await engine.get_config()
+    old_tf, old_mode = cfg.timeframe, cfg.account_mode
+    data = patch.model_dump(exclude_none=True)
+
+    if "pairs" in data:
+        pairs = [p for p in data["pairs"] if p in market.PAIRS]
+        if not pairs:
+            raise HTTPException(400, "Selecione pelo menos um par")
+        data["pairs"] = pairs
+    if "timeframe" in data and data["timeframe"] not in market.TIMEFRAMES:
+        raise HTTPException(400, "Timeframe inválido")
+    if "expiry_minutes" in data and data["expiry_minutes"] not in (1, 3, 5, 15):
+        raise HTTPException(400, "Expiração deve ser 1, 3, 5 ou 15 minutos")
+    if "account_mode" in data and data["account_mode"] not in ("PRACTICE", "REAL"):
+        raise HTTPException(400, "Modo de conta inválido")
+
+    for key, value in data.items():
+        setattr(cfg, key, value)
+    await engine.save_config(cfg)
+
+    if cfg.timeframe != old_tf:
+        engine.start_training(cfg.pairs, cfg.timeframe)
+    if cfg.account_mode != old_mode and broker_manager.connected:
+        try:
+            await broker_manager.change_mode(cfg.account_mode)
+        except BrokerError as exc:
+            raise HTTPException(502, str(exc))
+    return config_out(cfg)
+
+
+# ---------------------------- corretora ----------------------------
+
+
+@api_router.post("/broker/connect")
+async def broker_connect(payload: BrokerConnect):
+    if payload.mode not in ("PRACTICE", "REAL"):
+        raise HTTPException(400, "Modo de conta inválido")
+    try:
+        balance = await broker_manager.connect(payload.email, payload.password, payload.mode)
+    except BrokerError as exc:
+        raise HTTPException(502, str(exc))
+    cfg = await engine.get_config()
+    cfg.broker_email = payload.email
+    cfg.account_mode = payload.mode
+    await engine.save_config(cfg)
+    return {"connected": True, "balance": balance, "mode": payload.mode}
+
+
+@api_router.post("/broker/disconnect")
+async def broker_disconnect():
+    await broker_manager.disconnect()
+    return {"connected": False}
+
+
+@api_router.get("/broker/status")
+async def broker_status():
+    cfg = await engine.get_config()
+    connected = broker_manager.connected
+    balance = None
+    if connected:
+        try:
+            balance = await broker_manager.balance()
+        except BrokerError as exc:
+            broker_manager.last_error = str(exc)
+    return {
+        "connected": connected,
+        "broker": "iqoption" if connected else "simulado",
+        "email": broker_manager.email or cfg.broker_email,
+        "mode": cfg.account_mode,
+        "balance": balance,
+        "simulated_balance": await engine.simulated_balance(cfg),
+        "last_error": broker_manager.last_error,
+    }
+
+
+# ---------------------------- mercado ----------------------------
+
+
+@api_router.get("/market/quotes")
+async def market_quotes():
+    cfg = await engine.get_config()
+    return await market.quotes(cfg.pairs)
+
+
+# ---------------------------- sinais ----------------------------
+
+
+@api_router.get("/signals")
+async def list_signals(limit: int = Query(50, ge=1, le=200)):
+    return await dbx.db.signals.find({}, {"_id": 0}).sort("created_at", DESCENDING).limit(limit).to_list(limit)
+
+
+async def _execute(pair: str, direction: str, signal_id: Optional[str] = None) -> dict:
+    if pair not in market.PAIRS:
+        raise HTTPException(400, "Par inválido")
+    if direction not in ("CALL", "PUT"):
+        raise HTTPException(400, "Direção inválida")
+    cfg = await engine.get_config()
+    ok, reason = await engine.risk_ok(cfg)
+    if not ok:
+        raise HTTPException(400, f"Limite de risco: {reason}")
+    try:
+        trade = await engine.open_trade(cfg, pair, direction, signal_id=signal_id)
+    except (BrokerError, RuntimeError) as exc:
+        raise HTTPException(502, str(exc))
+    return {"trade_id": trade.trade_id, "broker": trade.broker, "mode": trade.mode, "amount": trade.amount}
+
+
+@api_router.post("/signals/{signal_id}/execute")
+async def execute_signal_route(signal_id: str):
+    doc = await dbx.db.signals.find_one({"signal_id": signal_id})
+    if not doc:
+        raise HTTPException(404, "Sinal não encontrado")
+    if doc["status"] != "pending":
+        raise HTTPException(400, "Sinal já processado")
+    result = await _execute(doc["pair"], doc["direction"], signal_id=signal_id)
+    await dbx.db.signals.update_one(
+        {"signal_id": signal_id}, {"$set": {"status": "executed", "trade_id": result["trade_id"]}}
+    )
+    return result
+
+
+# ---------------------------- operações ----------------------------
+
+
+@api_router.post("/trades/manual")
+async def manual_trade(payload: ManualTrade):
+    return await _execute(payload.pair, payload.direction)
+
+
+@api_router.get("/trades")
+async def list_trades(limit: int = Query(100, ge=1, le=300)):
+    return await dbx.db.trades.find({}, {"_id": 0}).sort("opened_at", DESCENDING).limit(limit).to_list(limit)
+
+
+# ---------------------------- estatísticas ----------------------------
+
+
+@api_router.get("/stats")
+async def stats():
+    cfg = await engine.get_config()
+    settled = await dbx.db.trades.find(
+        {"status": {"$in": ["won", "lost", "draw"]}}, {"_id": 0}
+    ).sort("closed_at", DESCENDING).limit(200).to_list(200)
+
+    wins = sum(1 for t in settled if t["status"] == "won")
+    losses = sum(1 for t in settled if t["status"] == "lost")
+    total = len(settled)
+    daily_pl = await engine.settled_today_pl()
+    open_trades = await dbx.db.trades.count_documents({"status": "open"})
+
+    sim_balance = await engine.simulated_balance(cfg)
+    balance = sim_balance
+    if broker_manager.connected:
+        try:
+            balance = await broker_manager.balance()
+        except BrokerError:
+            balance = sim_balance
+
+    curve_rows = sorted(settled[:20], key=lambda t: t.get("closed_at") or datetime.min)
+    curve, acc = [], 0.0
+    for t in curve_rows:
+        acc += float(t.get("profit") or 0)
+        curve.append(round(acc, 2))
+
+    recent = await dbx.db.trades.find({}, {"_id": 0}).sort("opened_at", DESCENDING).limit(6).to_list(6)
+
+    return {
+        "balance": balance,
+        "simulated": not broker_manager.connected,
+        "daily_pl": round(daily_pl, 2),
+        "win_rate": (wins / total) if total else 0.0,
+        "wins": wins,
+        "losses": losses,
+        "total": total,
+        "open_trades": open_trades,
+        "equity_curve": curve,
+        "recent_trades": recent,
+    }
+
+
+# ---------------------------- rede neural ----------------------------
+
+
+@api_router.post("/neural/train")
+async def neural_train():
+    cfg = await engine.get_config()
+    started = engine.start_training(cfg.pairs, cfg.timeframe)
+    if not started:
+        return {"started": False, "message": engine._training["progress"]}
+    return {"started": True, "message": "Treinamento iniciado"}
+
+
+@api_router.get("/neural/status")
+async def neural_status():
+    models = (
+        await dbx.db.neural_models.find({}, {"_id": 0})
+        .sort("trained_at", DESCENDING)
+        .limit(50)
+        .to_list(50)
+    )
+    return {"models": models, "training": engine._training["running"], "progress": engine._training["progress"]}
+
+
+app.include_router(api_router)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+async def startup():
+    asyncio.create_task(ensure_indexes())
+    engine.start(app)
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    engine.stop(app)
+    with suppress(Exception):
+        await broker_manager.disconnect()
+    dbx.client.close()

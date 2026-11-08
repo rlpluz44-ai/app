@@ -1,0 +1,149 @@
+import asyncio
+import time
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+PAIRS = {
+    "EURUSD": "EURUSD=X",
+    "GBPUSD": "GBPUSD=X",
+    "USDJPY": "USDJPY=X",
+    "AUDUSD": "AUDUSD=X",
+    "USDCAD": "USDCAD=X",
+    "USDCHF": "USDCHF=X",
+    "EURJPY": "EURJPY=X",
+    "EURGBP": "EURGBP=X",
+}
+
+TIMEFRAMES = {"1m": ("1m", "7d"), "5m": ("5m", "30d"), "15m": ("15m", "60d")}
+TF_MINUTES = {"1m": 1, "5m": 5, "15m": 15}
+# how old the newest candle may be (in minutes) before data counts as stale
+FRESH_LIMIT_MIN = {"1m": 5, "5m": 15, "15m": 45}
+
+FEATURES = [
+    "rsi",
+    "macd",
+    "macd_signal",
+    "macd_hist",
+    "ema9_diff",
+    "ema21_diff",
+    "bb_pos",
+    "atr_norm",
+    "stoch_k",
+    "stoch_d",
+    "ret1",
+    "ret3",
+]
+
+_cache: dict[str, tuple[float, pd.DataFrame]] = {}
+CACHE_TTL = 45.0
+
+
+def _download(pair: str, interval: str, period: str) -> pd.DataFrame:
+    df = yf.download(
+        PAIRS[pair], period=period, interval=interval,
+        auto_adjust=False, progress=False, threads=False,
+    )
+    if df is None or df.empty:
+        raise RuntimeError(f"sem dados de candles para {pair}")
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df[["Open", "High", "Low", "Close"]].dropna()
+    # never use the still-forming final candle
+    return df.iloc[:-1]
+
+
+async def get_candles(pair: str, timeframe: str) -> pd.DataFrame:
+    key = f"{pair}:{timeframe}"
+    cached = _cache.get(key)
+    if cached and time.monotonic() - cached[0] < CACHE_TTL:
+        return cached[1]
+    interval, period = TIMEFRAMES.get(timeframe, TIMEFRAMES["5m"])
+    df = await asyncio.to_thread(_download, pair, interval, period)
+    _cache[key] = (time.monotonic(), df)
+    return df
+
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    close, high, low = out["Close"], out["High"], out["Low"]
+
+    # RSI (Wilder)
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    out["rsi"] = 100 - 100 / (1 + rs)
+
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd = ema12 - ema26
+    out["macd"] = macd
+    out["macd_signal"] = macd.ewm(span=9, adjust=False).mean()
+    out["macd_hist"] = macd - out["macd_signal"]
+
+    out["ema9_diff"] = close / close.ewm(span=9, adjust=False).mean() - 1
+    out["ema21_diff"] = close / close.ewm(span=21, adjust=False).mean() - 1
+
+    sma20 = close.rolling(20).mean()
+    std20 = close.rolling(20).std()
+    upper, lower = sma20 + 2 * std20, sma20 - 2 * std20
+    out["bb_pos"] = (close - lower) / (upper - lower).replace(0, np.nan)
+
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
+    ).max(axis=1)
+    out["atr_norm"] = tr.ewm(alpha=1 / 14, adjust=False).mean() / close
+
+    ll = low.rolling(14).min()
+    hh = high.rolling(14).max()
+    out["stoch_k"] = 100 * (close - ll) / (hh - ll).replace(0, np.nan)
+    out["stoch_d"] = out["stoch_k"].rolling(3).mean()
+
+    out["ret1"] = close.pct_change(1)
+    out["ret3"] = close.pct_change(3)
+    return out
+
+
+def latest_snapshot(df: pd.DataFrame, timeframe: str = "5m") -> dict:
+    """Indicator snapshot of the newest completed candle."""
+    ind = add_indicators(df)
+    last = ind.iloc[-1]
+    feats = {f: float(last[f]) for f in FEATURES}
+    if any(np.isnan(v) for v in feats.values()):
+        return {}
+
+    now = pd.Timestamp.now(tz=df.index.tz)
+    age_min = (now - df.index[-1]).total_seconds() / 60
+    limit = FRESH_LIMIT_MIN.get(timeframe, 15)
+
+    return {
+        "price": float(last["Close"]),
+        "features": feats,
+        "fresh": age_min <= limit,
+        "age_min": round(age_min, 1),
+        "indicators": {
+            "rsi": round(feats["rsi"], 1),
+            "macd_hist": float(f"{feats['macd_hist']:.6f}"),
+            "stoch_k": round(feats["stoch_k"], 1),
+            "ema_trend": "alta" if feats["ema9_diff"] > 0 else "baixa",
+            "atr_pct": round(feats["atr_norm"] * 100, 3),
+        },
+    }
+
+
+async def quotes(pairs: list[str]) -> dict:
+    out: dict[str, dict] = {}
+    for pair in pairs:
+        try:
+            df = await get_candles(pair, "5m")
+            snap = latest_snapshot(df, "5m")
+            chg = 0.0
+            if snap and len(df) > 12:
+                chg = (snap["price"] / float(df["Close"].iloc[-13]) - 1) * 100
+            out[pair] = {"price": snap["price"], "change_pct": round(chg, 2), "fresh": bool(snap.get("fresh"))}
+        except Exception:
+            out[pair] = {"price": None, "change_pct": None}
+    return out
