@@ -52,6 +52,12 @@ async def health():
     return {"status": "ok"}
 
 
+# alias sob /api para clientes que apontam a base para a raiz da API
+@api_router.get("/health", include_in_schema=False)
+async def api_health():
+    return {"status": "ok"}
+
+
 # ---------------------------- request models ----------------------------
 
 
@@ -146,6 +152,9 @@ async def broker_connect(payload: BrokerConnect):
 @api_router.post("/broker/disconnect")
 async def broker_disconnect():
     await broker_manager.disconnect()
+    cfg = await engine.get_config()
+    cfg.broker_email = None
+    await engine.save_config(cfg)
     return {"connected": False}
 
 

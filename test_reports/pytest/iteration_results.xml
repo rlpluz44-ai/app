@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="5" time="97.936" timestamp="2026-11-08T19:27:55.773511+00:00" hostname="agent-env-108c08bf-8c43-4086-87be-acb61289b8b2"><testcase classname="tests.test_neurotrade_iteration" name="test_health_config_neural_broker" time="0.214"><failure message="requests.exceptions.JSONDecodeError: Expecting value: line 1 column 1 (char 0)">/root/.venv/lib/python3.11/site-packages/requests/models.py:1116: in json
+    return complexjson.loads(self.text, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.11/json/__init__.py:346: in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.11/json/decoder.py:337: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.11/json/decoder.py:355: in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+E   json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+During handling of the above exception, another exception occurred:
+backend/tests/test_neurotrade_iteration.py:21: in test_health_config_neural_broker
+    assert client.get(f"{BASE_URL}/health", timeout=20).json()["status"] == "ok"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/root/.venv/lib/python3.11/site-packages/requests/models.py:1120: in json
+    raise RequestsJSONDecodeError(e.msg, e.doc, e.pos)
+E   requests.exceptions.JSONDecodeError: Expecting value: line 1 column 1 (char 0)</failure></testcase><testcase classname="tests.test_neurotrade_iteration" name="test_config_validation_and_restore" time="0.259" /><testcase classname="tests.test_neurotrade_iteration" name="test_market_quotes_and_collections" time="0.290" /><testcase classname="tests.test_neurotrade_iteration" name="test_trade_lifecycle_and_stats" time="95.422"><failure message="AssertionError: assert 'open' in ('won', 'lost', 'draw')">backend/tests/test_neurotrade_iteration.py:66: in test_trade_lifecycle_and_stats
+    assert row["status"] in ("won", "lost", "draw")
+E   AssertionError: assert 'open' in ('won', 'lost', 'draw')</failure></testcase><testcase classname="tests.test_neurotrade_iteration" name="test_train_and_fake_broker" time="1.385" /></testsuite></testsuites>

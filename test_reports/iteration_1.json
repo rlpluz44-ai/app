@@ -1,0 +1,31 @@
+{
+  "summary": "Testes backend e UI móvel executados contra o preview público. 3/5 testes backend passaram; home/tabs/inputs renderizam, mas há falhas críticas de contrato e liquidação.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/health", "issue": "Retorna 404; health só está exposto em /health, que no domínio público é servido pelo frontend HTML. Contrato solicitado /api/health não funciona.", "priority": "HIGH"},
+      {"endpoint": "POST /api/trades/manual + motor de liquidação", "issue": "Trade manual permaneceu status open após 95s. Configuração expiry_minutes=5 e o código usa minutos, incompatível com o fluxo solicitado de liquidação em ~90s.", "priority": "HIGH"},
+      {"endpoint": "GET /api/signais", "issue": "Rota solicitada não existe; implementação usa /api/signals. Clientes que seguem o contrato em português recebem 404.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "GET /api/config", "issue": "Config persistida retornou broker_email preenchido após tentativa de conexão falsa; credencial deve continuar apenas em memória e não aparecer na configuração pública."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "Home / mercado fechado", "issue": "Banner não apareceu em uma carga automatizada quando quotes ainda não estavam disponíveis (condição depende de quotesQ.data); apareceu na screenshot inicial após carregamento.", "affected_testIDs": ["market-closed-banner"]}
+    ],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_neurotrade_iteration.py", "/app/test_reports/pytest/iteration_results.xml", "/app/test_reports/ui2/automation_output/20261108_192949_4785b39f067f/console_20261108_192949.log"],
+  "action_items": ["Expor GET /api/health com JSON status ok.", "Alinhar unidade/expiração do trade com o requisito de ~90s ou atualizar o contrato; retestar liquidação e stats.", "Adicionar alias /api/signais ou corrigir o contrato consumido.", "Não persistir broker_email após conexão falsa/falha e limpar valor indevido."],
+  "critical_code_review_comments": ["server.py registra health fora do APIRouter /api, causando divergência de ingress.", "models.py usa DEFAULT_PAIRS com 4 pares embora o requisito de configuração inicial seja 8; o banco atual está populado com 8, portanto novo ambiente pode regredir.", "frontend/src/api.ts usa EXPO_PUBLIC_BACKEND_URL; confirmar que esse é o nome oficial, pois o requisito menciona EXPO_BACKEND_URL."],
+  "updated_files": ["/app/backend/tests/test_neurotrade_iteration.py", "/app/test_reports/iteration_1.json"],
+  "success_rate": {"backend": "60% (3/5 testes)", "frontend": "100% dos checks executados (home, tabs Sinais/IA/Ajustes e input); banner intermitente durante carregamento"},
+  "seed_data_creation": "Criado somente um trade TEST indireto via fluxo manual; não houve seed/reset. Dados não foram apagados para preservar rastreabilidade.",
+  "retest_needed": true,
+  "should_call_test_agent_after_fix": true,
+  "context_for_next_testing_agent": "Preview público https://neural-trade-bot-7--8elegw7u.preview.emergentagent.com. Mercado fechado esperado; não confundir ausência de sinais com bug. Teste manual criou trades abertos e não deve ser repetido em massa.",
+  "rca_of_issue": "Health foi definido em app.get('/health') antes/fora do router prefixado, portanto ingress /api/health não encontra a rota. Liquidação calcula expires_at com timedelta(minutes=cfg.expiry_minutes); com configuração 5, aguardar 95s não é suficiente. A UI condiciona o banner a quotesQ.data e pode não exibi-lo no primeiro render enquanto quotes falha ou carrega."
+}
