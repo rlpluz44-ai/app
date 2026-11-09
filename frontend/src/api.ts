@@ -9,7 +9,14 @@ async function handle<T>(response: Response): Promise<T> {
     let detail = `Erro ${response.status}`;
     try {
       const body = await response.json();
-      if (typeof body.detail === "string") detail = body.detail;
+      if (typeof body.detail === "string") {
+        detail = body.detail;
+      } else if (Array.isArray(body.detail) && body.detail.length > 0) {
+        // erro de validação do FastAPI: mostra o campo e a mensagem de forma legível
+        const first = body.detail[0];
+        const field = (first.loc ?? []).filter((l: string) => l !== "body").join(".");
+        detail = field ? `Valor inválido em ${field}: ${first.msg}` : `Valor inválido: ${first.msg}`;
+      }
     } catch {
       // mantém o detalhe padrão
     }

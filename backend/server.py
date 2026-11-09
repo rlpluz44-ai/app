@@ -66,7 +66,7 @@ class ConfigUpdate(BaseModel):
     bankroll: Optional[float] = Field(default=None, gt=0)
     stake: Optional[float] = Field(default=None, gt=0)
     payout: Optional[float] = Field(default=None, ge=0.5, le=0.98)
-    max_daily_loss: Optional[float] = Field(default=None, ge=0.5, le=0.98)
+    max_daily_loss: Optional[float] = Field(default=None, gt=0)
     max_open_trades: Optional[int] = Field(default=None, ge=1, le=10)
     expiry_minutes: Optional[int] = None
     min_confidence: Optional[float] = Field(default=None, ge=0.5, le=0.75)
