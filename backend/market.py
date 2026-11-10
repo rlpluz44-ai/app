@@ -16,6 +16,11 @@ PAIRS = {
     "EURGBP": "EURGBP=X",
 }
 
+# pares OTC da IQ Option (feed sintético da corretora, disponível fora do horário
+# do mercado comum) — só funcionam com a corretora conectada
+OTC_PAIRS = {f"{k}-OTC": f"{v[:-2]}-OTC" for k, v in PAIRS.items()}
+VALID_PAIRS = {**PAIRS, **OTC_PAIRS}
+
 TIMEFRAMES = {"1m": ("1m", "7d"), "5m": ("5m", "30d"), "15m": ("15m", "60d")}
 TF_MINUTES = {"1m": 1, "5m": 5, "15m": 15}
 # how old the newest candle may be (in minutes) before data counts as stale
@@ -137,6 +142,9 @@ def latest_snapshot(df: pd.DataFrame, timeframe: str = "5m") -> dict:
 async def quotes(pairs: list[str]) -> dict:
     out: dict[str, dict] = {}
     for pair in pairs:
+        if pair in OTC_PAIRS:
+            out[pair] = {"price": None, "change_pct": None, "fresh": False}
+            continue
         try:
             df = await get_candles(pair, "5m")
             snap = latest_snapshot(df, "5m")

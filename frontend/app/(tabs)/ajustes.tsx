@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 import dayjs from "dayjs";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -15,6 +15,7 @@ import type { AppConfig, BrokerStatus } from "@/src/types";
 import { maskEmail, money } from "@/src/utils/format";
 
 const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
+const OTC_LIST = PAIR_LIST.map((p) => `${p}-OTC`);
 const EXPIRY_OPTIONS = [1, 3, 5, 15];
 const CONFIDENCE_OPTIONS = [0.55, 0.6, 0.65, 0.7];
 
@@ -44,12 +45,14 @@ export default function AjustesScreen() {
   const [bankroll, setBankroll] = useState("");
   const [stake, setStake] = useState("");
   const [maxLoss, setMaxLoss] = useState("");
+  const [scheduleDraft, setScheduleDraft] = useState<{ start: string; end: string }[]>([]);
 
   useEffect(() => {
     if (!cfg) return;
     setBankroll(String(cfg.bankroll));
     setStake(String(cfg.stake));
     setMaxLoss(String(cfg.max_daily_loss));
+    setScheduleDraft(cfg.schedule.map((w) => ({ ...w })));
   }, [cfg]);
 
   const updateConfig = useMutation({
@@ -93,6 +96,18 @@ export default function AjustesScreen() {
     }
     updateConfig.mutate({ bankroll: b, stake: s, max_daily_loss: m });
     toast.show("Valores salvos", "success");
+  };
+
+  const saveSchedule = () => {
+    const valid = /^([01]\d|2[0-3]):[0-5]\d$/;
+    for (const w of scheduleDraft) {
+      if (!valid.test(w.start) || !valid.test(w.start) || w.start >= w.end) {
+        toast.show("Horários devem estar no formato 09:00, com início antes do fim", "error");
+        return;
+      }
+    }
+    updateConfig.mutate({ schedule: scheduleDraft });
+    toast.show("Horários salvos", "success");
   };
 
   const togglePair = (p: string) => {
@@ -318,7 +333,8 @@ export default function AjustesScreen() {
         {/* Pares operados */}
         <SectionTitle title="Pares operados" />
         <Card>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm }}>
+          <Text style={styles.sub}>MERCADO MUNDIAL</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
             {PAIR_LIST.map((p) => (
               <Chip
                 key={p}
@@ -329,9 +345,77 @@ export default function AjustesScreen() {
               />
             ))}
           </ScrollView>
+
+          <Text style={styles.sub}>OTC · DISPONÍVEL 24H (REQUER CORRETORA CONECTADA)</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
+            {OTC_LIST.map((p) => (
+              <Chip
+                key={p}
+                testID={`pair-chip-${p}`}
+                label={p.replace("-OTC", " OTC")}
+                active={cfg?.pairs?.includes(p)}
+                onPress={() => togglePair(p)}
+              />
+            ))}
+          </ScrollView>
           <Text style={styles.hint}>
-            A IA monitora apenas os pares selecionados. Timeframe atual: velas de {cfg?.timeframe ?? "5m"}.
+            A IA monitora apenas os pares selecionados. Pares OTC usam o feed da corretora e o modelo é treinado
+            automaticamente ao conectar. Timeframe atual: velas de {cfg?.timeframe ?? "5m"}.
           </Text>
+        </Card>
+
+        {/* Horário de operação */}
+        <SectionTitle title="Horário de operação" />
+        <Card>
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <View style={{ flex: 1, paddingRight: spacing.md }}>
+              <Text style={styles.cardTitle}>Operar só nos horários definidos</Text>
+              <Text style={styles.sub}>Segunda a sexta · horário de Brasília</Text>
+            </View>
+            <Switch
+              testID="schedule-switch"
+              value={!!cfg?.schedule_enabled}
+              onValueChange={(v) => updateConfig.mutate({ schedule_enabled: v })}
+              trackColor={{ false: colors.surfaceTertiary, true: colors.brandPrimary }}
+              thumbColor="#FFFFFF"
+              ios_backgroundColor={colors.surfaceTertiary}
+            />
+          </View>
+          {cfg?.schedule_enabled && (
+            <View style={{ gap: spacing.sm, marginTop: spacing.md }}>
+              {scheduleDraft.map((w, i) => (
+                <View key={i} style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+                  <TextInput
+                    testID={`schedule-start-${i}`}
+                    style={[styles.input, { flex: 1 }]}
+                    keyboardType="numbers-and-punctuation"
+                    value={w.start}
+                    placeholder="09:00"
+                    placeholderTextColor={colors.muted}
+                    onChangeText={(t) =>
+                      setScheduleDraft((d) => d.map((x, j) => (j === i ? { ...x, start: t } : x)))
+                    }
+                  />
+                  <Text style={{ color: colors.muted, fontWeight: "700" }}>→</Text>
+                  <TextInput
+                    testID={`schedule-end-${i}`}
+                    style={[styles.input, { flex: 1 }]}
+                    keyboardType="numbers-and-punctuation"
+                    value={w.end}
+                    placeholder="11:00"
+                    placeholderTextColor={colors.muted}
+                    onChangeText={(t) =>
+                      setScheduleDraft((d) => d.map((x, j) => (j === i ? { ...x, end: t } : x)))
+                    }
+                  />
+                </View>
+              ))}
+              <Button title="Salvar horários" testID="save-schedule-button" loading={updateConfig.isPending} onPress={saveSchedule} />
+              <Text style={styles.hint}>
+                Fora dessas janelas a IA não envia entradas automáticas (entradas manuais continuam liberadas).
+              </Text>
+            </View>
+          )}
         </Card>
 
         {/* Aviso */}

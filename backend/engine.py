@@ -1,7 +1,8 @@
 import asyncio
 import logging
 import uuid
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import dbx
 import market
@@ -12,7 +13,19 @@ from models import AppConfig, NeuralModel, Signal, Trade, utcnow
 logger = logging.getLogger(__name__)
 
 TICK_SECONDS = 20
+BRT = ZoneInfo("America/Sao_Paulo")
 _training = {"running": False, "progress": "inativo"}
+
+
+def schedule_ok(cfg: AppConfig) -> bool:
+    """Agenda de operação: segunda a sexta, janelas no horário de Brasília."""
+    if not cfg.schedule_enabled:
+        return True
+    now = datetime.now(BRT)
+    if now.weekday() >= 5:  # sábado=5, domingo=6
+        return False
+    hm = now.strftime("%H:%M")
+    return any(str(w.get("start", "")) <= hm < str(w.get("end", "")) for w in (cfg.schedule or []))
 
 
 async def get_config() -> AppConfig:
@@ -66,9 +79,12 @@ async def risk_ok(cfg: AppConfig) -> tuple[bool, str]:
 
 
 async def open_trade(cfg: AppConfig, pair: str, direction: str, signal_id: str | None = None) -> Trade:
+    is_otc = pair.endswith("-OTC")
     if broker_manager.connected:
         order_id = await broker_manager.buy(pair, direction, cfg.stake, cfg.expiry_minutes)
         broker_name, mode, entry_price = "iqoption", cfg.account_mode, None
+    elif is_otc:
+        raise BrokerError("Pares OTC requerem conexão com a corretora (Ajustes → Corretora)")
     else:
         df = await market.get_candles(pair, cfg.timeframe)
         snap = market.latest_snapshot(df, cfg.timeframe)
@@ -148,9 +164,22 @@ async def tick():
         {"$set": {"status": "expired"}},
     )
 
-    # 2) generate fresh signals for each enabled pair
+    # 2) geração de sinais — respeita o horário de operação (seg–sex, janelas configuradas)
+    if cfg.schedule_enabled and not schedule_ok(cfg):
+        return
     window_start = now - timedelta(minutes=cfg.expiry_minutes)
     for pair in cfg.pairs:
+        is_otc = pair.endswith("-OTC")
+        pred_df = None
+        if is_otc:
+            # pares OTC usam o feed de candles da própria corretora
+            if not broker_manager.connected:
+                continue
+            try:
+                pred_df = await broker_manager.candles(pair)
+            except (BrokerError, Exception) as exc:
+                logger.warning("candles OTC %s: %s", pair, exc)
+                continue
         recent = await dbx.db.signals.count_documents(
             {
                 "pair": pair,
@@ -160,7 +189,7 @@ async def tick():
         )
         if recent:
             continue
-        pred = await neural.predict(pair, cfg.timeframe)
+        pred = await neural.predict(pair, cfg.timeframe, df=pred_df)
         if not pred:
             continue
 
@@ -200,9 +229,19 @@ async def train_all(pairs: list[str], timeframe: str):
     _training.update(running=True, progress="iniciando")
     try:
         for i, pair in enumerate(pairs):
+            df = None
+            if pair.endswith("-OTC"):
+                if not broker_manager.connected:
+                    _training["progress"] = f"{pair}: requer corretora conectada"
+                    continue
+                try:
+                    df = await broker_manager.candles(pair, count=1000)
+                except BrokerError as exc:
+                    logger.warning("treino %s falhou: %s", pair, exc)
+                    continue
             _training["progress"] = f"treinando {pair} ({i + 1}/{len(pairs)})"
             try:
-                res = await neural.train_pair(pair, timeframe)
+                res = await neural.train_pair(pair, timeframe, df=df)
                 model = NeuralModel(
                     key=f"{pair}_{timeframe}",
                     pair=pair,

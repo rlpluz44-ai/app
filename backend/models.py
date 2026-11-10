@@ -57,6 +57,14 @@ class AppConfig(BaseDocument):
     timeframe: str = "5m"
     account_mode: str = "PRACTICE"  # PRACTICE | REAL
     broker_email: Optional[str] = None
+    schedule_enabled: bool = True
+    schedule: list[dict[str, str]] = Field(
+        default_factory=lambda: [
+            {"start": "09:00", "end": "11:00"},
+            {"start": "14:00", "end": "18:00"},
+            {"start": "20:00", "end": "22:00"},
+        ]
+    )
     updated_at: datetime = Field(default_factory=utcnow)
 
 

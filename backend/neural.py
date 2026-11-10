@@ -50,9 +50,10 @@ def _train_sync(pair: str, timeframe: str, X, y) -> float:
     return accuracy
 
 
-async def train_pair(pair: str, timeframe: str) -> dict:
-    interval, period = market.TIMEFRAMES.get(timeframe, market.TIMEFRAMES["5m"])
-    df = await asyncio.to_thread(market._download, pair, interval, period)
+async def train_pair(pair: str, timeframe: str, df=None) -> dict:
+    if df is None:
+        interval, period = market.TIMEFRAMES.get(timeframe, market.TIMEFRAMES["5m"])
+        df = await asyncio.to_thread(market._download, pair, interval, period)
     X, y = build_dataset(df)
     if len(X) < 300:
         raise RuntimeError(f"dados insuficientes para treinar {pair} ({len(X)} amostras)")
@@ -71,11 +72,25 @@ def _load(pair: str, timeframe: str):
     return _pipeline_cache[key]
 
 
-async def predict(pair: str, timeframe: str):
+def _confluence(direction: str, feats: dict) -> tuple[int, bool]:
+    """Confluência técnica: quantos dos 3 filtros (EMA, MACD, RSI) concordam
+    com a direção prevista pela rede; e se o par está sobrecomprado/sobrevendido
+    (bloqueia entrada contra reversão imediata)."""
+    if direction == "CALL":
+        votes = int(feats["ema9_diff"] > 0) + int(feats["macd_hist"] > 0) + int(feats["rsi"] > 50)
+        blocked = feats["rsi"] >= 75 or feats["stoch_k"] >= 85
+    else:
+        votes = int(feats["ema9_diff"] < 0) + int(feats["macd_hist"] < 0) + int(feats["rsi"] < 50)
+        blocked = feats["rsi"] <= 25 or feats["stoch_k"] <= 15
+    return votes, blocked
+
+
+async def predict(pair: str, timeframe: str, df=None):
     pipe = _load(pair, timeframe)
     if pipe is None:
         return None
-    df = await market.get_candles(pair, timeframe)
+    if df is None:
+        df = await market.get_candles(pair, timeframe)
     snap = market.latest_snapshot(df, timeframe)
     if not snap or not snap["fresh"]:
         return None
@@ -83,6 +98,10 @@ async def predict(pair: str, timeframe: str):
     proba = pipe.predict_proba(row)[0]
     p_up = float(proba[1])
     direction = "CALL" if p_up >= 0.5 else "PUT"
+    votes, blocked = _confluence(direction, snap["features"])
+    if blocked or votes < 2:
+        return None  # rede e indicadores não concordam — sinal de baixa qualidade
+    snap["indicators"]["confluencia"] = f"{votes}/3"
     return {
         "direction": direction,
         "confidence": max(p_up, 1 - p_up),

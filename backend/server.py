@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from contextlib import suppress
 from datetime import datetime
 from typing import List, Optional
@@ -58,6 +59,11 @@ async def api_health():
     return {"status": "ok"}
 
 
+@api_router.get("/")
+async def root():
+    return {"app": "NeuroTrade AI", "status": "ok"}
+
+
 # ---------------------------- request models ----------------------------
 
 
@@ -106,10 +112,23 @@ async def update_config_route(patch: ConfigUpdate):
     data = patch.model_dump(exclude_none=True)
 
     if "pairs" in data:
-        pairs = [p for p in data["pairs"] if p in market.PAIRS]
+        pairs = [p for p in data["pairs"] if p in market.VALID_PAIRS]
         if not pairs:
             raise HTTPException(400, "Selecione pelo menos um par")
         data["pairs"] = pairs
+    if "schedule" in data:
+        sched = data["schedule"]
+        if not isinstance(sched, list) or not (1 <= len(sched) <= 5):
+            raise HTTPException(400, "Agenda inválida (1 a 5 janelas)")
+        cleaned = []
+        for w in sched:
+            start, end = str(w.get("start", "")), str(w.get("end", ""))
+            if not (re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", start) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", end)):
+                raise HTTPException(400, "Horários devem estar no formato HH:MM (ex.: 09:00)")
+            if start >= end:
+                raise HTTPException(400, "O início da janela deve ser antes do fim")
+            cleaned.append({"start": start, "end": end})
+        data["schedule"] = cleaned
     if "timeframe" in data and data["timeframe"] not in market.TIMEFRAMES:
         raise HTTPException(400, "Timeframe inválido")
     if "expiry_minutes" in data and data["expiry_minutes"] not in (1, 3, 5, 15):
@@ -146,6 +165,14 @@ async def broker_connect(payload: BrokerConnect):
     cfg.broker_email = payload.email
     cfg.account_mode = payload.mode
     await engine.save_config(cfg)
+    # treina modelos para os pares OTC selecionados (feed exclusivo da corretora)
+    otc_selected = [p for p in cfg.pairs if p.endswith("-OTC")]
+    if otc_selected:
+        have = await dbx.db.neural_models.count_documents(
+            {"key": {"$in": [f"{p}_{cfg.timeframe}" for p in otc_selected]}}
+        )
+        if have < len(otc_selected):
+            engine.start_training(otc_selected, cfg.timeframe)
     return {"connected": True, "balance": balance, "mode": payload.mode}
 
 
@@ -197,7 +224,7 @@ async def list_signals(limit: int = Query(50, ge=1, le=200)):
 
 
 async def _execute(pair: str, direction: str, signal_id: Optional[str] = None) -> dict:
-    if pair not in market.PAIRS:
+    if pair not in market.VALID_PAIRS:
         raise HTTPException(400, "Par inválido")
     if direction not in ("CALL", "PUT"):
         raise HTTPException(400, "Direção inválida")
@@ -209,6 +236,9 @@ async def _execute(pair: str, direction: str, signal_id: Optional[str] = None) -
         trade = await engine.open_trade(cfg, pair, direction, signal_id=signal_id)
     except (BrokerError, RuntimeError) as exc:
         raise HTTPException(502, str(exc))
+    except Exception as exc:
+        logger.exception("erro inesperado ao abrir entrada %s %s", pair, direction)
+        raise HTTPException(502, f"Não foi possível abrir a entrada agora: {exc}")
     return {"trade_id": trade.trade_id, "broker": trade.broker, "mode": trade.mode, "amount": trade.amount}
 
 

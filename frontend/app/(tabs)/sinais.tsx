@@ -40,7 +40,7 @@ export default function SinaisScreen() {
     onError: (e: Error) => toast.show(e.message, "error"),
   });
 
-  const operatedPairs = configQ.data?.pairs ?? [];
+  const operatedPairs = useMemo(() => configQ.data?.pairs ?? [], [configQ.data?.pairs]);
   const chips = useMemo(() => {
     return [
       { key: "todos" as FilterKey, label: "Todos" },
@@ -56,7 +56,7 @@ export default function SinaisScreen() {
     if (filter === "executadas") return all.filter((s) => s.status === "executed");
     if (filter === "todos") return all;
     return all.filter((s) => s.pair === filter);
-  }, [signalsQ.data, filter, configQ.data?.min_confidence, operatedPairs]);
+  }, [signalsQ.data, filter, configQ.data?.min_confidence]);
 
   const statusBadge = (s: Signal) => {
     if (s.status === "pending") return { label: "AGUARDANDO", kind: "warning" as const };
@@ -161,6 +161,7 @@ export default function SinaisScreen() {
                 <Text style={styles.tag}>MACD {macd}</Text>
                 <Text style={styles.tag}>ESTO {ind.stoch_k ?? "--"}</Text>
                 <Text style={styles.tag}>EMA {ind.ema_trend ?? "--"}</Text>
+                {ind.confluencia ? <Text style={styles.tag}>Confluência {ind.confluencia}</Text> : null}
               </View>
 
               <View style={styles.cardFooter}>

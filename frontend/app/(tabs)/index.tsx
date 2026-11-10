@@ -24,6 +24,18 @@ function tradeBadge(t: Trade): { label: string; kind: "success" | "error" | "war
   return { label: "ERRO", kind: "muted" };
 }
 
+function scheduleState(cfg: AppConfig | undefined): { open: boolean; label: string } {
+  if (!cfg?.schedule_enabled) return { open: true, label: "24 horas" };
+  const opts = { timeZone: "America/Sao_Paulo" } as const;
+  const hm = new Date().toLocaleTimeString("pt-BR", { ...opts, hour: "2-digit", minute: "2-digit", hour12: false });
+  const wd = new Date().toLocaleDateString("en-US", { ...opts, weekday: "short" });
+  const weekend = wd.startsWith("Sat") || wd.startsWith("Sun");
+  if (weekend) return { open: false, label: "segunda 09:00" };
+  if (cfg.schedule.some((w) => w.start <= hm && hm < w.end)) return { open: true, label: "agora" };
+  const next = cfg.schedule.find((w) => w.start > hm);
+  return { open: false, label: next ? `hoje às ${next.start}` : "segunda às 09:00" };
+}
+
 export default function PainelScreen() {
   const { colors } = useTheme();
   const styles = useStyles();
@@ -87,6 +99,9 @@ export default function PainelScreen() {
 
   const selectedQuote = quotesQ.data?.[manualPair];
   const marketOpen = Object.values(quotesQ.data ?? {}).some((q) => q.fresh);
+  const schedule = scheduleState(cfg);
+  const scheduleOpen = schedule.open;
+  const scheduleLabel = schedule.open ? "agora" : schedule.label;
   const bottomPad = (usesNativeTabs ? insets.bottom : 0) + spacing.xxxl;
 
   return (
@@ -124,6 +139,24 @@ export default function PainelScreen() {
             <MaterialDesignIcons name="information-outline" size={16} color={colors.warning} />
             <Text style={styles.closedText}>
               Mercado forex fechado (fim de semana). As entradas automáticas retomam quando o mercado abrir.
+            </Text>
+          </View>
+        )}
+        {stats && cfg && stats.daily_pl <= -Math.abs(cfg.max_daily_loss) && (
+          <View style={[styles.closedBanner, { backgroundColor: colors.errorSoft }]} testID="risk-limit-banner">
+            <MaterialDesignIcons name="shield-check-outline" size={16} color={colors.error} />
+            <Text style={[styles.closedText, { color: colors.error }]}>
+              Limite de perda diária atingido ({money(cfg.max_daily_loss)}). Entradas automáticas pausadas até amanhã
+              para proteger a banca.
+            </Text>
+          </View>
+        )}
+
+        {marketOpen && !scheduleOpen && cfg && (
+          <View style={styles.closedBanner} testID="schedule-banner">
+            <MaterialDesignIcons name="clock-outline" size={16} color={colors.warning} />
+            <Text style={styles.closedText}>
+              Fora do horário de operação · a IA envia entradas {scheduleLabel}.
             </Text>
           </View>
         )}

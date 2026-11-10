@@ -13,6 +13,8 @@ export interface AppConfig {
   timeframe: string;
   account_mode: "PRACTICE" | "REAL";
   broker_email: string | null;
+  schedule_enabled: boolean;
+  schedule: { start: string; end: string }[];
   updated_at: string;
 }
 

@@ -95,5 +95,42 @@ class BrokerManager:
                 )
             )
 
+    async def candles(self, pair: str, count: int = 120, size: int = 300):
+        """Candles direto do feed da corretora (necessário para pares OTC).
+        size em segundos por vela (300 = 5 min)."""
+        import time as _time
+
+        import pandas as pd
+
+        if not self.connected or not self.client:
+            raise BrokerError("Corretora não conectada")
+        async with self.lock:
+            raw = await asyncio.wait_for(
+                asyncio.to_thread(self.client.get_candles, pair, size, count, _time.time()),
+                timeout=90,
+            )
+        if not raw:
+            raise BrokerError(f"Sem candles da corretora para {pair}")
+        rows = []
+        for c in raw:
+            try:
+                rows.append(
+                    {
+                        "ts": pd.to_datetime(float(c["from"]), unit="s", utc=True),
+                        "Open": float(c["open"]),
+                        "High": float(c.get("max", c["open"])),
+                        "Low": float(c.get("min", c["open"])),
+                        "Close": float(c["close"]),
+                    }
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        if len(rows) < 60:
+            raise BrokerError(f"Candles insuficientes para {pair}")
+        df = pd.DataFrame(rows).set_index("ts").sort_index()
+        df = df[~df.index.duplicated(keep="last")]
+        # descarta a vela ainda em formação
+        return df.iloc[:-1]
+
 
 broker_manager = BrokerManager()
