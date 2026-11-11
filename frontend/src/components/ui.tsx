@@ -113,10 +113,20 @@ export function Bar({ value, color }: { value: number; color?: string }) {
   );
 }
 
-export function StatTile({ label, value, valueColor }: { label: string; value: string; valueColor?: string }) {
+export function StatTile({
+  label,
+  value,
+  valueColor,
+  testID,
+}: {
+  label: string;
+  value: string;
+  valueColor?: string;
+  testID?: string;
+}) {
   const styles = useStyles();
   return (
-    <View style={styles.statTile}>
+    <View style={styles.statTile} testID={testID}>
       <Text style={styles.statLabel}>{label}</Text>
       <Text style={[styles.statValue, valueColor ? { color: valueColor } : null]}>{value}</Text>
     </View>

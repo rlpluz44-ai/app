@@ -1,9 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as Haptics from "expo-haptics";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 import { useRouter } from "expo-router";
 import dayjs from "dayjs";
-import { Pressable, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
+import { Platform, Pressable, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { apiGet, apiPost, apiPut } from "@/src/api";
@@ -21,7 +22,7 @@ function tradeBadge(t: Trade): { label: string; kind: "success" | "error" | "war
   if (t.status === "lost") return { label: "LOSS", kind: "error" };
   if (t.status === "open") return { label: "ABERTA", kind: "info" };
   if (t.status === "draw") return { label: "EMPATE", kind: "muted" };
-  return { label: "ERRO", kind: "muted" };
+  return { label: "CONFERIR", kind: "warning" };
 }
 
 function scheduleState(cfg: AppConfig | undefined): { open: boolean; label: string } {
@@ -67,6 +68,28 @@ export default function PainelScreen() {
   const stats = statsQ.data;
   const broker = brokerQ.data;
 
+  // Alerta quando a IA abre uma nova entrada automática
+  const seenTrades = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    const recent = stats?.recent_trades ?? [];
+    if (seenTrades.current === null) {
+      seenTrades.current = new Set(recent.map((t) => t.trade_id));
+      return;
+    }
+    const fresh = recent.filter((t) => !seenTrades.current!.has(t.trade_id) && t.signal_id && t.status === "open");
+    recent.forEach((t) => seenTrades.current!.add(t.trade_id));
+    if (fresh.length) {
+      const t = fresh[0];
+      toast.show(
+        `IA abriu entrada: ${t.pair} ${t.direction === "CALL" ? "COMPRA" : "VENDA"} · ${money(t.amount)}`,
+        "success",
+      );
+      if (Platform.OS !== "web") {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
+    }
+  }, [stats?.recent_trades, toast]);
+
   const pending = useMemo(
     () => (signalsQ.data ?? []).filter((s) => s.status === "pending").slice(0, 8),
     [signalsQ.data],
@@ -80,9 +103,9 @@ export default function PainelScreen() {
 
   const manualTrade = useMutation({
     mutationFn: (p: { pair: string; direction: Direction }) =>
-      apiPost<{ trade_id: string }>("/trades/manual", p),
-    onSuccess: () => {
-      toast.show("Entrada enviada à corretora", "success");
+      apiPost<{ trade_id: string; broker: string }>("/trades/manual", p),
+    onSuccess: (r) => {
+      toast.show(r.broker === "iqoption" ? "Entrada enviada à IQ Option" : "Entrada simulada aberta", "success");
       qc.invalidateQueries({ queryKey: ["stats"] });
       qc.invalidateQueries({ queryKey: ["signals"] });
     },
@@ -152,6 +175,26 @@ export default function PainelScreen() {
           </View>
         )}
 
+        {broker && !broker.connected && broker.email && (
+          <Pressable
+            testID="reconnect-banner"
+            onPress={() => router.push("/ajustes")}
+            style={[styles.closedBanner, { backgroundColor: colors.infoSoft }]}
+          >
+            <MaterialDesignIcons name="information-outline" size={16} color={colors.info} />
+            <Text style={[styles.closedText, { color: colors.info }]}>
+              IQ Option desconectada — entradas em modo simulado. Toque para reconectar sua conta.
+            </Text>
+          </Pressable>
+        )}
+        {stats && cfg && cfg.daily_profit_target > 0 && stats.daily_pl >= cfg.daily_profit_target && (
+          <View style={[styles.closedBanner, { backgroundColor: colors.successSoft }]} testID="profit-target-banner">
+            <MaterialDesignIcons name="trophy-outline" size={16} color={colors.success} />
+            <Text style={[styles.closedText, { color: colors.success }]}>
+              Meta de lucro diário atingida ({money(cfg.daily_profit_target)}). Entradas automáticas pausadas até amanhã.
+            </Text>
+          </View>
+        )}
         {marketOpen && !scheduleOpen && cfg && (
           <View style={styles.closedBanner} testID="schedule-banner">
             <MaterialDesignIcons name="clock-outline" size={16} color={colors.warning} />
@@ -203,6 +246,7 @@ export default function PainelScreen() {
                 confiança
               </Text>
             </View>
+            <View style={styles.switchHit}>
             <Switch
               testID="auto-trade-switch"
               value={!!cfg?.auto_trade}
@@ -211,6 +255,7 @@ export default function PainelScreen() {
               thumbColor="#FFFFFF"
               ios_backgroundColor={colors.surfaceTertiary}
             />
+            </View>
           </View>
         </Card>
 
@@ -375,6 +420,7 @@ const useStyles = makeStyles((colors) => ({
   },
   connDot: { width: 7, height: 7, borderRadius: 4 },
   connText: { color: colors.onSurfaceSecondary, fontSize: 11, fontWeight: "600" },
+  switchHit: { minWidth: 52, minHeight: 44, alignItems: "center", justifyContent: "center" },
   closedBanner: {
     flexDirection: "row",
     alignItems: "center",

@@ -39,7 +39,17 @@ class BrokerManager:
                 raise BrokerError("Tempo esgotado ao conectar na IQ Option. Tente novamente.")
             if not ok:
                 self.last_error = str(err)
-                raise BrokerError(f"Falha na autenticação: {err}")
+                raw = str(err).lower()
+                if "invalid_credentials" in raw or "wrong credentials" in raw:
+                    msg = "E-mail ou senha incorretos"
+                elif "2fa" in raw or "two" in raw:
+                    msg = "Sua conta usa verificação em duas etapas — desative-a na IQ Option para conectar"
+                elif "blocked" in raw or "ban" in raw:
+                    msg = "Conta bloqueada ou acesso negado pela IQ Option"
+                else:
+                    msg = "Não foi possível autenticar na IQ Option. Tente novamente em instantes"
+                self.last_error = msg
+                raise BrokerError(f"Falha na autenticação: {msg}")
             await asyncio.to_thread(client.change_balance, mode)
             self.email, self._password, self.mode = email, password, mode
             self.client = client

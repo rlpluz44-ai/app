@@ -1,0 +1,61 @@
+{
+  "summary": "Iteration 2: backend pytest (16 tests, 10 passed, 4 real failures, 2 failed due to test assertion / proxy issue) plus Playwright mobile (375x667) tests of Painel, Ajustes, IA and Sinais. Working: /api/ and /api/health return 200, config limits / profit target / soros persist, negative target returns 422, OTC pairs accepted, invalid pairs filtered, neural v2 fields present, the IA screen and its 'Como funciona' card, manual trade from the UI, and the reconnect banner taking you to Ajustes. CRITICAL: the schedule and schedule_enabled fields are missing from ConfigUpdate, so the backend silently ignores them. Saving the schedule shows 'Horários salvos' even though nothing is saved, and invalid schedules return 200. Also, every HTTPException(502) loses its body behind the public proxy, which serves Cloudflare HTML instead, so the user sees 'Erro 502' instead of the OTC or broker message. The 'Soros' feature is actually martingale. The Sinais card always shows 'Stake US$ 0,00'. No deprecated Expo packages detected.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "PUT /api/config (schedule, schedule_enabled)", "issue": "ConfigUpdate (server.py:70-83) has no `schedule` or `schedule_enabled` fields. Pydantic drops them, so the validation block at server.py:121-133 never runs: a valid schedule is not saved, start '25:00' or start>=end return 200 instead of 400, and the schedule_enabled toggle is not saved. Fix: add `schedule: Optional[List[Dict[str,str]]] = None` and `schedule_enabled: Optional[bool] = None`.", "priority": "CRITICAL"},
+      {"endpoint": "POST /api/trades/manual, /api/broker/connect, /api/signals/{id}/execute, PUT /api/config", "issue": "Business and broker errors use HTTP 502. Through the public ingress (Cloudflare), a 502 body is replaced by an HTML 'Bad gateway' page. Verified: the OTC trade without a broker returns HTML publicly, but the JSON detail 'Pares OTC requerem conexão com a corretora (Ajustes → Corretora)' on localhost:8001. The frontend api.ts then shows only 'Erro 502', and a broker login failure would show the same. Fix: use 4xx instead (400, 409 or 424).", "priority": "HIGH"},
+      {"endpoint": "engine.py Soros logic (lines 168-172, 243-244)", "issue": "What is called 'Soros' is martingale: the stake doubles after a LOSS (the UI text says so too). In Brazilian trading, Soros means reinvesting stake+profit after a WIN and resetting after a LOSS. This is the wrong business logic and carries more risk.", "priority": "HIGH"},
+      {"endpoint": "neural.py HORIZON=3 vs expiry", "issue": "The model target is the direction 3 candles ahead (15 min on 5m candles), but trades expire after cfg.expiry_minutes (default 5 = 1 candle). The measured accuracy does not match the trade being placed.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "neural.py:86-99", "issue": "The threshold is chosen by maximizing accuracy on the same test split that is then reported as out-of-sample 'acerto filtrado' and checked against ASSERTIVE_FLOOR. This is selection bias: the number is optimistic. Some models have only 30-37 samples (coverage 1-2%). Calibrate on a separate validation split and report on a held-out split."},
+      {"endpoint": "GET /api/stats win_rate", "issue": "win_rate = wins/total, where total includes draws (59/168 = 35%, but 59/(59+63) = 48%). The same misleading 35% shows on Painel and IA."},
+      {"endpoint": "Simulated settlement (engine.py:149-160)", "issue": "High draw rate (46 of 168 simulated trades): the exit price is the latest candle snapshot, which is often the same delayed close as the entry. Probably a stale feed."},
+      {"endpoint": "risk_ok (engine.py:83)", "issue": "The stake is checked against cfg.bankroll, not against the current simulated balance. Trades are still allowed while the simulated balance is -US$4,25."},
+      {"endpoint": "settled_today_pl (engine.py:49)", "issue": "The 'day' starts at UTC midnight (21:00 BRT), not Brasília midnight, so the daily loss limit and profit target reset at the wrong time."},
+      {"endpoint": "OTC models", "issue": "OTC models are still legacy (no version; selective_accuracy missing). /broker/connect only retrains when the model count is below the number of selected OTC pairs, without checking version==2, so the old v1 OTC models may never be upgraded."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Ajustes > Horário de operação", "issue": "'Horários salvos' toast appears but nothing is saved: the input goes back to 09:00 after refetch. The switch does not save either. Root cause: backend ConfigUpdate.", "testID": "save-schedule-button / schedule-switch", "priority": "HIGH"},
+      {"component": "Ajustes > schedule end inputs", "issue": "The end-time inputs overflow the screen: schedule-end-0 starts at x=279 and is 216px wide, so its right edge is at 495px on a 375px screen.", "testID": "schedule-end-0..2", "priority": "MEDIUM"},
+      {"component": "Sinais card", "issue": "sinais.tsx:179 is hardcoded to `money(item.price ? 0 : 0)`, so every card shows 'Stake US$ 0,00'.", "testID": "signal-confidence-<PAIR>", "priority": "MEDIUM"},
+      {"component": "Painel manual entry toast", "issue": "In simulated mode, the toast says 'Entrada enviada à corretora' (misleading).", "testID": "manual-put-button", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Error messages from backend 502", "issue": "The user sees 'Erro 502' instead of the PT-BR detail for the OTC trade without a broker or a broker login failure (proxy replaces the body).", "affected_testIDs": ["manual-call-button", "manual-put-button", "broker-connect-button"]}
+    ],
+    "design_issues": [
+      {"screen": "Ajustes/Painel", "issues": ["Switches (auto-trade-switch, schedule-switch, soros-switch) have a 40x20 touch target, below the 44pt minimum", "IA header says '14 par(es) monitorado(s)' but config has 16 pairs (AUDUSD-OTC and USDCAD-OTC have no model)"]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_neurotrade_iter2.py", "/app/test_reports/pytest/pytest_iter2.xml"],
+  "action_items": [
+    "Add schedule and schedule_enabled to ConfigUpdate in server.py, then retest the 400 validation and saving",
+    "Replace HTTPException(502) for business and broker errors with 4xx (e.g. 400, 409 or 424) so the ingress does not replace the body",
+    "Re-implement Soros properly (after a WIN, next stake = stake + profit for N levels; reset on LOSS), or rename the feature to Martingale and warn about the risk",
+    "Align the neural HORIZON with expiry_minutes/timeframe (e.g. horizon = expiry_minutes / timeframe minutes)",
+    "Calibrate the threshold on a separate validation split; report acerto filtrado on an untouched test split",
+    "Fix the Sinais stake display (sinais.tsx:179)",
+    "Fix the schedule input row overflow in ajustes.tsx",
+    "Exclude draws from win_rate, or label it accordingly",
+    "Use the Brasília day boundary in settled_today_pl; check the stake against the simulated balance",
+    "Retrain OTC models to v2 on connect when the version is below 2",
+    "Toast text for simulated trades"
+  ],
+  "critical_code_review_comments": [
+    "server.py ConfigUpdate is missing the schedule fields, so the validation code below it is dead code",
+    "Status 502 is misused for application errors",
+    "Selection bias in neural.py threshold calibration inflates the reported accuracy that the 'modo assertivo' depends on",
+    "Soros state is kept in server memory (_soros dict) and is lost on restart"
+  ],
+  "updated_files": ["/app/backend/tests/test_neurotrade_iter2.py (new)"],
+  "success_rate": {"backend": "69% (11/16 after fixing my assertion; 4 schedule failures + 1 OTC proxy failure)", "frontend": "80%"},
+  "seed_data_creation": "Created 2 simulated trades (EURUSD CALL via API, GBPUSD PUT via UI). There is no delete endpoint; they settle normally. Config was restored exactly to its original values (verified by diff).",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Original pairs list has 16 pairs (8 regular + 8 OTC); always restore it. Broker not connected; account_mode=REAL and broker_email are stored in the user's data, do not touch. Testing on the public URL: a 502 returns Cloudflare HTML. The backend reloads when files in backend/tests change (WatchFiles).",
+  "rca_of_issue": "Schedule: ConfigUpdate has no schedule fields, so patch.model_dump(exclude_none=True) never contains 'schedule' and the setattr loop skips it. Error messages: Cloudflare intercepts origin 502 responses."
+}

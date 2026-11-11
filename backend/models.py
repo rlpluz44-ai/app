@@ -58,6 +58,8 @@ class AppConfig(BaseDocument):
     account_mode: str = "PRACTICE"  # PRACTICE | REAL
     broker_email: Optional[str] = None
     schedule_enabled: bool = True
+    daily_profit_target: float = 0.0  # 0 = desativado
+    soros_enabled: bool = False
     schedule: list[dict[str, str]] = Field(
         default_factory=lambda: [
             {"start": "09:00", "end": "11:00"},
@@ -95,6 +97,7 @@ class Trade(BaseDocument):
     exit_price: Optional[float] = None
     profit: Optional[float] = None
     order_id: Optional[str] = None
+    soros_level: int = 0
     opened_at: datetime = Field(default_factory=utcnow)
     expires_at: datetime = Field(default_factory=utcnow)
     closed_at: Optional[datetime] = None
@@ -106,4 +109,10 @@ class NeuralModel(BaseDocument):
     timeframe: str
     accuracy: float
     samples: int
+    selective_accuracy: float = 0.0
+    coverage: float = 0.0
+    threshold: float = 0.55
+    selective_samples: int = 0
+    version: int = 1
+    horizon: int = 3
     trained_at: datetime = Field(default_factory=utcnow)

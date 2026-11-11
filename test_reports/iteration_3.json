@@ -1,0 +1,51 @@
+{
+  "summary": "Iteration 3 retest of the fixes from iteration 2. Backend: 16/16 pytest pass (15 API tests plus a Soros unit test with mocked DB and market). Bug #1 (schedule persistence and validation) is fixed. Bug #2 (4xx errors whose message reaches the UI) is fixed. Bug #3 (Soros) is fixed for auto-trade, with one remaining manual-path flaw. Bug #4 is fixed: models are v3 with horizon=1 and a 60/20/20 split. win_rate now excludes draws. The risk check blocks entries with 'saldo simulado insuficiente'. The day boundary is Brasília midnight. /api/neural/status lists v3 models only and the IA header shows 8 pairs. Frontend on 375/390px: Painel, Sinais, IA and Ajustes load with no page errors. Schedule edit, save, reload and the switch all persist. Schedule inputs fit the screen (147px at 390, 139.5px at 375). The toasts 'Entrada simulada aberta' and 'saldo simulado insuficiente' appear. There is no 'Erro 502' and no 'Stake US$ 0,00'. New issues: (1) the broker connect error toast shows raw English JSON from IQ Option; (2) simulated trades are settled up to 10s BEFORE expiry, confirmed on trade a423fb9e (closed 15:49:00.03, expiry 15:49:05.19); (3) manual and signal entries ignore Soros but still consume the Soros cycle; (4) the Switch touch target is still the native size, because the wrapper View does not extend the hit area. No deprecated Expo packages were checked as part of this retest scope.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "engine.tick/settle_trade", "issue": "Trades are settled when now >= expires_at - 10s (engine.py:210), so simulated results are decided up to 10s BEFORE expiry. Confirmed: trade a423fb9e closed_at 15:49:00.028 with expires_at 15:49:05.191. On IQ Option, result() could also be polled before the option closes."},
+      {"endpoint": "POST /api/trades/manual, POST /api/signals/{id}/execute", "issue": "_execute calls open_trade without an amount, so the base stake is used. open_trade still sets soros_level=1 when _soros[pair]>0 (engine.py:132). A manual trade after a WIN is therefore flagged as Soros with the base amount, and its WIN or LOSS resets the cycle, so the reinvestment is lost. risk_ok is also checked against the stake, not next_amount."},
+      {"endpoint": "POST /api/broker/connect", "issue": "Returns 409 correctly, but detail is 'Falha na autenticação: {\"code\":\"invalid_credentials\",\"message\":\"You entered the wrong credentials...\"}'. This raw English JSON is shown in the toast and in broker-status-text. It should be mapped to PT-BR, e.g. 'E-mail ou senha incorretos'."},
+      {"endpoint": "engine.horizon_for", "issue": "Expiry 1 or 3 min on the 5m timeframe gives round(0.2 or 0.6), clamped to 1 candle (5 min). The model's horizon still does not match the expiry for 1 and 3 min. Restrict expiry to multiples of the timeframe, or use 1m candles for short expiries."},
+      {"endpoint": "neural.predict", "issue": "The 'Acerto histórico' (selective_accuracy) is measured at the calibrated threshold only. Live signals also require min_confidence 0.7, confluence >= 2 and the 15m trend filter, so the displayed accuracy does not describe the live filter. Test sample sizes are small (27-114), so values like USDCAD 72.6% on 84 samples carry about ±10pp of noise."},
+      {"endpoint": "iqoptionapi (broker)", "issue": "backend.out.log has 224x 'Asset AUDUSD-OTC / USDCAD-OTC not found on consts' from earlier connected sessions. These 2 OTC pairs are offered in the UI but are not in the iqoptionapi ACTIVES constants, so candles and buy calls fail for them. Add their ids to the constants or hide the pairs."},
+      {"endpoint": "engine._soros", "issue": "Soros state is in memory only and is lost on every backend restart or reload."},
+      {"endpoint": "PUT /api/config (422)", "issue": "Pydantic messages reach the UI in English, e.g. 'Valor inválido em stake: Input should be greater than 0'."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Ajustes saveValues/saveSchedule", "issue": "The success toasts 'Valores salvos' and 'Horários salvos' are shown right after mutate(), before the server answers (ajustes.tsx:101,113). If the server rejects the change, success is announced anyway; the error toast replaces it moments later. Move them to onSuccess.", "testID": "save-values-button, save-schedule-button", "priority": "low"},
+      {"component": "Broker connect error", "issue": "The toast shows raw IQ Option JSON in English (see backend minor issue).", "testID": "broker-connect-button, broker-status-text", "priority": "medium"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Ajustes/Painel", "issues": ["The Switch hit area is still the native 40x20 on web (about 51x31 on iOS). The switchHit wrapper is a plain View (52x44 layout), so it does not enlarge the touch area. Wrap it in a Pressable that toggles the value, or add hitSlop on a Pressable wrapper (soros-switch, schedule-switch, auto-trade-switch).", "max-trades-minus/plus are 40x40, below 44.", "Sinais: execute-signal button height is 40 and filter chips are 36px tall, below 44."]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_neurotrade_iter3.py", "/app/backend/tests/test_soros_unit.py", "/app/test_reports/pytest/pytest_iter3.xml", "/app/test_reports/ui3_schedule.png", "/app/test_reports/ui3_connect_toast.png", "/app/test_reports/ui3_sinais.png", "/app/test_reports/ui3_ia.png"],
+  "action_items": [
+    "Settle trades only when now >= expires_at (remove the -10s tolerance in engine.tick), and for IQ Option poll the result after expiry",
+    "Apply Soros consistently: in _execute use engine.next_amount(cfg, pair) and pass amount to risk_ok and open_trade, or set soros_level only when amount > stake",
+    "Map IQ Option auth errors (invalid_credentials etc.) to PT-BR messages in broker.py before raising BrokerError",
+    "Move the 'Valores salvos' and 'Horários salvos' toasts into the mutation onSuccess",
+    "Make Switch touch targets >= 44pt with a Pressable wrapper that toggles the value; raise stepper, Executar and filter chips to 44",
+    "Restrict expiry_minutes to multiples of the timeframe, or use 1m candles for 1/3-min expiries",
+    "Handle AUDUSD-OTC and USDCAD-OTC missing from the iqoptionapi constants (add ids or hide the pairs)",
+    "Optionally persist Soros state in Mongo and translate Pydantic 422 messages"
+  ],
+  "critical_code_review_comments": [
+    "server.py schedule validation is correct: HH:MM regex, start < end, 1-5 windows. Overlapping windows are not checked (minor).",
+    "neural.py 60/20/20 chronological split is implemented correctly. The final model is retrained on all data with the calibrated threshold, which is acceptable.",
+    "broker_connect only retrains OTC models when the version mismatches; it does not check whether the horizon mismatches.",
+    "Old signals in the DB (e.g. EURJPY 51% 'EXECUTADA') predate the current filters (min_conf 0.7) and have no acerto_hist, so 'Acerto histórico' could not be seen in the UI yet."
+  ],
+  "updated_files": ["/app/frontend/src/components/ui.tsx (StatTile now forwards a testID prop, so win-rate-tile renders)", "/app/backend/tests/test_neurotrade_iter3.py (new)", "/app/backend/tests/test_soros_unit.py (new)"],
+  "success_rate": {"backend": "100% of the 16 tests (8 minor issues found by code review and log inspection)", "frontend": "about 90% (all retest items pass; connect toast is raw JSON; touch-target issues remain)"},
+  "seed_data_creation": "2 simulated TEST trades were created with bankroll temporarily set to 500: a423fb9e (EURUSD CALL, lost -5.00) and 7bb4d95c (GBPUSD PUT, open at report time). Bankroll was restored to 95. Schedule was restored to 09-11/14-18/20-22 with schedule_enabled=true. Original config was otherwise unchanged (auto_trade false, soros false, account_mode REAL, broker_email kept). These 2 trades change the simulated balance by their P/L.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Use EXPO_PUBLIC_BACKEND_URL from frontend/.env (there is no EXPO_BACKEND_URL key). pytest.ini adds xdist '-n' by default. Creating or editing files under /app/backend/tests triggers a WatchFiles backend reload, which resets broker state and the in-memory Soros. Simulated balance is about 0, so manual trades return 400 'saldo simulado insuficiente' unless bankroll is raised temporarily. Painel manual pairs list forex only (no OTC chips), so the OTC 409 can only be tested through the API.",
+  "rca_of_issue": "Early settlement: engine.tick uses `if now >= exp - timedelta(seconds=10)` (engine.py:210). With a 20s tick, a trade can be settled up to 10s before expiry using the price at that moment. Reproduce: open a simulated trade and compare closed_at with expires_at. Mitigation: use now >= exp."
+}

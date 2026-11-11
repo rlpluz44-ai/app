@@ -8,6 +8,7 @@ from typing import List, Optional
 import dbx
 import engine
 import market
+import neural
 from broker import BrokerError, broker_manager
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 from models import AppConfig
@@ -73,12 +74,16 @@ class ConfigUpdate(BaseModel):
     stake: Optional[float] = Field(default=None, gt=0)
     payout: Optional[float] = Field(default=None, ge=0.5, le=0.98)
     max_daily_loss: Optional[float] = Field(default=None, gt=0)
+    daily_profit_target: Optional[float] = Field(default=None, ge=0)
+    soros_enabled: Optional[bool] = None
     max_open_trades: Optional[int] = Field(default=None, ge=1, le=10)
     expiry_minutes: Optional[int] = None
     min_confidence: Optional[float] = Field(default=None, ge=0.5, le=0.75)
     pairs: Optional[List[str]] = None
     timeframe: Optional[str] = None
     account_mode: Optional[str] = None
+    schedule: Optional[List[dict]] = None
+    schedule_enabled: Optional[bool] = None
 
 
 class BrokerConnect(BaseModel):
@@ -108,7 +113,7 @@ async def get_config_route():
 @api_router.put("/config")
 async def update_config_route(patch: ConfigUpdate):
     cfg = await engine.get_config()
-    old_tf, old_mode = cfg.timeframe, cfg.account_mode
+    old_tf, old_mode, old_exp = cfg.timeframe, cfg.account_mode, cfg.expiry_minutes
     data = patch.model_dump(exclude_none=True)
 
     if "pairs" in data:
@@ -131,8 +136,8 @@ async def update_config_route(patch: ConfigUpdate):
         data["schedule"] = cleaned
     if "timeframe" in data and data["timeframe"] not in market.TIMEFRAMES:
         raise HTTPException(400, "Timeframe inválido")
-    if "expiry_minutes" in data and data["expiry_minutes"] not in (1, 3, 5, 15):
-        raise HTTPException(400, "Expiração deve ser 1, 3, 5 ou 15 minutos")
+    if "expiry_minutes" in data and data["expiry_minutes"] not in (5, 15):
+        raise HTTPException(400, "Expiração deve ser 5 ou 15 minutos (alinhada às velas de 5 min da IA)")
     if "account_mode" in data and data["account_mode"] not in ("PRACTICE", "REAL"):
         raise HTTPException(400, "Modo de conta inválido")
 
@@ -140,13 +145,13 @@ async def update_config_route(patch: ConfigUpdate):
         setattr(cfg, key, value)
     await engine.save_config(cfg)
 
-    if cfg.timeframe != old_tf:
+    if cfg.timeframe != old_tf or engine.horizon_for(cfg) != max(1, round(old_exp / market.TF_MINUTES.get(old_tf, 5))):
         engine.start_training(cfg.pairs, cfg.timeframe)
     if cfg.account_mode != old_mode and broker_manager.connected:
         try:
             await broker_manager.change_mode(cfg.account_mode)
         except BrokerError as exc:
-            raise HTTPException(502, str(exc))
+            raise HTTPException(409, str(exc))
     return config_out(cfg)
 
 
@@ -160,7 +165,7 @@ async def broker_connect(payload: BrokerConnect):
     try:
         balance = await broker_manager.connect(payload.email, payload.password, payload.mode)
     except BrokerError as exc:
-        raise HTTPException(502, str(exc))
+        raise HTTPException(409, str(exc))
     cfg = await engine.get_config()
     cfg.broker_email = payload.email
     cfg.account_mode = payload.mode
@@ -169,7 +174,7 @@ async def broker_connect(payload: BrokerConnect):
     otc_selected = [p for p in cfg.pairs if p.endswith("-OTC")]
     if otc_selected:
         have = await dbx.db.neural_models.count_documents(
-            {"key": {"$in": [f"{p}_{cfg.timeframe}" for p in otc_selected]}}
+            {"key": {"$in": [f"{p}_{cfg.timeframe}" for p in otc_selected]}, "version": neural.MODEL_VERSION}
         )
         if have < len(otc_selected):
             engine.start_training(otc_selected, cfg.timeframe)
@@ -228,6 +233,8 @@ async def _execute(pair: str, direction: str, signal_id: Optional[str] = None) -
         raise HTTPException(400, "Par inválido")
     if direction not in ("CALL", "PUT"):
         raise HTTPException(400, "Direção inválida")
+    if pair.endswith("-OTC") and not broker_manager.connected:
+        raise HTTPException(409, "Pares OTC requerem conexão com a corretora (Ajustes → Corretora)")
     cfg = await engine.get_config()
     ok, reason = await engine.risk_ok(cfg)
     if not ok:
@@ -235,10 +242,10 @@ async def _execute(pair: str, direction: str, signal_id: Optional[str] = None) -
     try:
         trade = await engine.open_trade(cfg, pair, direction, signal_id=signal_id)
     except (BrokerError, RuntimeError) as exc:
-        raise HTTPException(502, str(exc))
+        raise HTTPException(409, str(exc))
     except Exception as exc:
         logger.exception("erro inesperado ao abrir entrada %s %s", pair, direction)
-        raise HTTPException(502, f"Não foi possível abrir a entrada agora: {exc}")
+        raise HTTPException(409, f"Não foi possível abrir a entrada agora: {exc}")
     return {"trade_id": trade.trade_id, "broker": trade.broker, "mode": trade.mode, "amount": trade.amount}
 
 
@@ -305,7 +312,7 @@ async def stats():
         "balance": balance,
         "simulated": not broker_manager.connected,
         "daily_pl": round(daily_pl, 2),
-        "win_rate": (wins / total) if total else 0.0,
+        "win_rate": (wins / (wins + losses)) if (wins + losses) else 0.0,
         "wins": wins,
         "losses": losses,
         "total": total,
@@ -330,7 +337,7 @@ async def neural_train():
 @api_router.get("/neural/status")
 async def neural_status():
     models = (
-        await dbx.db.neural_models.find({}, {"_id": 0})
+        await dbx.db.neural_models.find({"version": neural.MODEL_VERSION}, {"_id": 0})
         .sort("trained_at", DESCENDING)
         .limit(50)
         .to_list(50)

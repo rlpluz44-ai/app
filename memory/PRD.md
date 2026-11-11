@@ -32,6 +32,16 @@
 - [x] Banner de mercado fechado (fim de semana) — sinais retomam na abertura
 - [x] Testado: testes backend via curl + pytest, UI via automação; liquidação verificada ponta a ponta
 
+## Implementado (2026-11-11)
+- [x] Fix 422 (limite errado em max_daily_loss) e 404 (rota raiz /api/), mensagens de erro em PT-BR, erros 4xx (não 502)
+- [x] Pares OTC (6 suportados pela lib: EURUSD, GBPUSD, USDJPY, USDCHF, EURJPY, EURGBP) via feed da corretora
+- [x] Agenda seg–sex 09–11, 14–18, 20–22 (Brasília), editável; dia vira à meia-noite de Brasília
+- [x] Meta de lucro diário, Soros real (1 nível, persistido no Mongo), alerta (toast + vibração) quando a IA abre entrada
+- [x] Análise v3: ensemble (MLP + HistGradientBoosting + Logística), EMA50/ADX/inclinação RSI/corpo da vela, confirmação 15m, horizonte = expiração, divisão 60/20/20 (limite calibrado, acerto medido em teste nunca visto), modo assertivo (só opera pares com acerto ≥ 56%)
+- [x] Expiração limitada a 5/15 min (alinhada às velas de 5m); entradas IQ sem conexão liberam vaga após 10 min (status CONFERIR)
+- [x] Win rate sem empates; bloqueio por saldo simulado insuficiente
+- Nota honesta: 90% de acerto não é atingível de forma confiável; acerto filtrado real por par 38–73% (hoje só USDCAD passa o piso)
+
 ## Backlog priorizado
 - **P0**: nenhum pendente
 - **P1**: gráfico de candles por sinal; notificações quando a IA abrir entrada (só com pedido explícito do usuário)

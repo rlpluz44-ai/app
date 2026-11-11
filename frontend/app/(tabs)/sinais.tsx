@@ -11,7 +11,7 @@ import { Badge, Bar, Button, Card, Chip } from "@/src/components/ui";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
 import type { AppConfig, Signal } from "@/src/types";
-import { money, pct, price } from "@/src/utils/format";
+import { pct, price } from "@/src/utils/format";
 
 type FilterKey = "todos" | "alta" | "executadas" | (string & {});
 
@@ -31,9 +31,9 @@ export default function SinaisScreen() {
   });
 
   const execMut = useMutation({
-    mutationFn: (signal_id: string) => apiPost<{ trade_id: string }>(`/signals/${signal_id}/execute`),
-    onSuccess: () => {
-      toast.show("Entrada enviada à corretora", "success");
+    mutationFn: (signal_id: string) => apiPost<{ trade_id: string; broker: string }>(`/signals/${signal_id}/execute`),
+    onSuccess: (r) => {
+      toast.show(r.broker === "iqoption" ? "Entrada enviada à IQ Option" : "Entrada simulada aberta", "success");
       qc.invalidateQueries({ queryKey: ["signals"] });
       qc.invalidateQueries({ queryKey: ["stats"] });
     },
@@ -172,12 +172,10 @@ export default function SinaisScreen() {
                     testID={`execute-signal-${item.signal_id}`}
                     loading={execMut.isPending && execMut.variables === item.signal_id}
                     onPress={() => execMut.mutate(item.signal_id)}
-                    style={{ height: 40, paddingHorizontal: spacing.lg }}
+                    style={{ height: 44, paddingHorizontal: spacing.lg }}
                   />
                 )}
-                {item.trade_id && item.status === "executed" && (
-                  <Text style={styles.tiny}>Stake {money(item.price ? 0 : 0)}</Text>
-                )}
+                {ind.acerto_hist ? <Text style={styles.tiny}>Acerto no teste {ind.acerto_hist}%</Text> : null}
               </View>
             </Card>
           );

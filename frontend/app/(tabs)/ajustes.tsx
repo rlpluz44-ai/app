@@ -15,8 +15,8 @@ import type { AppConfig, BrokerStatus } from "@/src/types";
 import { maskEmail, money } from "@/src/utils/format";
 
 const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
-const OTC_LIST = PAIR_LIST.map((p) => `${p}-OTC`);
-const EXPIRY_OPTIONS = [1, 3, 5, 15];
+const OTC_LIST = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"].map((p) => `${p}-OTC`);
+const EXPIRY_OPTIONS = [5, 15];
 const CONFIDENCE_OPTIONS = [0.55, 0.6, 0.65, 0.7];
 
 function num(s: string): number {
@@ -45,6 +45,7 @@ export default function AjustesScreen() {
   const [bankroll, setBankroll] = useState("");
   const [stake, setStake] = useState("");
   const [maxLoss, setMaxLoss] = useState("");
+  const [profitTarget, setProfitTarget] = useState("");
   const [scheduleDraft, setScheduleDraft] = useState<{ start: string; end: string }[]>([]);
 
   useEffect(() => {
@@ -52,6 +53,7 @@ export default function AjustesScreen() {
     setBankroll(String(cfg.bankroll));
     setStake(String(cfg.stake));
     setMaxLoss(String(cfg.max_daily_loss));
+    setProfitTarget(String(cfg.daily_profit_target ?? 0));
     setScheduleDraft(cfg.schedule.map((w) => ({ ...w })));
   }, [cfg]);
 
@@ -90,24 +92,29 @@ export default function AjustesScreen() {
     const b = num(bankroll);
     const s = num(stake);
     const m = num(maxLoss);
-    if (!Number.isFinite(b) || !Number.isFinite(s) || !Number.isFinite(m)) {
+    const pt = profitTarget.trim() === "" ? 0 : num(profitTarget);
+    if (!Number.isFinite(b) || !Number.isFinite(s) || !Number.isFinite(m) || !Number.isFinite(pt) || pt < 0) {
       toast.show("Preencha valores numéricos válidos", "error");
       return;
     }
-    updateConfig.mutate({ bankroll: b, stake: s, max_daily_loss: m });
-    toast.show("Valores salvos", "success");
+    updateConfig.mutate(
+      { bankroll: b, stake: s, max_daily_loss: m, daily_profit_target: pt },
+      { onSuccess: () => toast.show("Valores salvos", "success") },
+    );
   };
 
   const saveSchedule = () => {
     const valid = /^([01]\d|2[0-3]):[0-5]\d$/;
     for (const w of scheduleDraft) {
-      if (!valid.test(w.start) || !valid.test(w.start) || w.start >= w.end) {
+      if (!valid.test(w.start) || !valid.test(w.end) || w.start >= w.end) {
         toast.show("Horários devem estar no formato 09:00, com início antes do fim", "error");
         return;
       }
     }
-    updateConfig.mutate({ schedule: scheduleDraft });
-    toast.show("Horários salvos", "success");
+    updateConfig.mutate(
+      { schedule: scheduleDraft },
+      { onSuccess: () => toast.show("Horários salvos", "success") },
+    );
   };
 
   const togglePair = (p: string) => {
@@ -303,6 +310,47 @@ export default function AjustesScreen() {
             </View>
           </View>
 
+          <View style={{ marginTop: spacing.md }}>
+            <Text style={styles.sub}>META DE LUCRO DIÁRIO (US$ · 0 = SEM META)</Text>
+            <TextInput
+              testID="profit-target-input"
+              style={[styles.input, { marginTop: 4 }]}
+              keyboardType="numeric"
+              value={profitTarget}
+              onChangeText={setProfitTarget}
+              placeholder="0"
+              placeholderTextColor={colors.muted}
+            />
+            <Text style={styles.hint}>Ao bater a meta, a IA para de enviar entradas até o dia seguinte.</Text>
+          </View>
+          <Button
+            title="Salvar limites"
+            testID="save-limits-button"
+            loading={updateConfig.isPending}
+            onPress={saveValues}
+            style={{ marginTop: spacing.sm, marginBottom: spacing.md }}
+          />
+
+          <View style={{ flexDirection: "row", alignItems: "center", marginBottom: spacing.md }}>
+            <View style={{ flex: 1, paddingRight: spacing.md }}>
+              <Text style={styles.cardTitle}>Gerenciamento Soros</Text>
+              <Text style={styles.hint}>
+                Após um WIN, a próxima entrada do mesmo par reinveste o valor + o lucro (1 nível). Depois de
+                um WIN no Soros, ou de qualquer LOSS, volta ao valor base.
+              </Text>
+            </View>
+            <View style={styles.switchHit}>
+            <Switch
+              testID="soros-switch"
+              value={!!cfg?.soros_enabled}
+              onValueChange={(v) => updateConfig.mutate({ soros_enabled: v })}
+              trackColor={{ false: colors.surfaceTertiary, true: colors.brandPrimary }}
+              thumbColor="#FFFFFF"
+              ios_backgroundColor={colors.surfaceTertiary}
+            />
+            </View>
+          </View>
+
           <Text style={styles.sub}>EXPIRAÇÃO DA ENTRADA</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
             {EXPIRY_OPTIONS.map((m) => (
@@ -372,6 +420,7 @@ export default function AjustesScreen() {
               <Text style={styles.cardTitle}>Operar só nos horários definidos</Text>
               <Text style={styles.sub}>Segunda a sexta · horário de Brasília</Text>
             </View>
+            <View style={styles.switchHit}>
             <Switch
               testID="schedule-switch"
               value={!!cfg?.schedule_enabled}
@@ -380,6 +429,7 @@ export default function AjustesScreen() {
               thumbColor="#FFFFFF"
               ios_backgroundColor={colors.surfaceTertiary}
             />
+            </View>
           </View>
           {cfg?.schedule_enabled && (
             <View style={{ gap: spacing.sm, marginTop: spacing.md }}>
@@ -387,7 +437,7 @@ export default function AjustesScreen() {
                 <View key={i} style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
                   <TextInput
                     testID={`schedule-start-${i}`}
-                    style={[styles.input, { flex: 1 }]}
+                    style={[styles.input, styles.timeInput]}
                     keyboardType="numbers-and-punctuation"
                     value={w.start}
                     placeholder="09:00"
@@ -399,7 +449,7 @@ export default function AjustesScreen() {
                   <Text style={{ color: colors.muted, fontWeight: "700" }}>→</Text>
                   <TextInput
                     testID={`schedule-end-${i}`}
-                    style={[styles.input, { flex: 1 }]}
+                    style={[styles.input, styles.timeInput]}
                     keyboardType="numbers-and-punctuation"
                     value={w.end}
                     placeholder="11:00"
@@ -463,10 +513,12 @@ const useStyles = makeStyles((colors) => ({
     fontSize: 15,
   },
   hint: { color: colors.muted, fontSize: 11, marginTop: spacing.sm, lineHeight: 16 },
+  timeInput: { flex: 1, minWidth: 0, width: 0, textAlign: "center" },
+  switchHit: { minWidth: 52, minHeight: 44, alignItems: "center", justifyContent: "center" },
   stepper: { flex: 1 },
   stepBtn: {
-    width: 40,
-    height: 40,
+    width: 44,
+    height: 44,
     borderRadius: radius.md,
     borderWidth: 1,
     alignItems: "center",

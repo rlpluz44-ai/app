@@ -94,24 +94,38 @@ export default function IAScreen() {
             <Text style={styles.empty}>Nenhum modelo treinado ainda. Toque em Treinar agora para começar.</Text>
           </Card>
         ) : (
-          models.map((m) => (
-            <Card key={m.key} style={{ marginBottom: spacing.md }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={styles.pairName} testID={`model-accuracy-${m.pair}`}>
-                  {m.pair} · {m.timeframe}
+          models.map((m) => {
+            const sel = m.selective_accuracy ?? 0;
+            const active = sel >= 0.56;
+            const color = active ? colors.success : colors.warning;
+            return (
+              <Card key={m.key} style={{ marginBottom: spacing.md }}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.pairName} testID={`model-accuracy-${m.pair}`}>
+                      {m.pair} · {m.timeframe}
+                    </Text>
+                    <Text style={[styles.tiny, { marginTop: 2, color }]}>
+                      {active ? "OPERANDO · acerto comprovado" : "EM ESPERA · acerto insuficiente"}
+                    </Text>
+                  </View>
+                  <View style={{ alignItems: "flex-end" }}>
+                    <Text style={[styles.accText, { color }]} testID={`model-selective-${m.pair}`}>
+                      {sel ? pct(sel, 1) : "--"}
+                    </Text>
+                    <Text style={[styles.tiny, { marginTop: 0 }]}>acerto filtrado</Text>
+                  </View>
+                </View>
+                <View style={{ marginTop: spacing.sm }}>
+                  <Bar value={sel} color={color} />
+                </View>
+                <Text style={styles.tiny}>
+                  Sem filtro: {pct(m.accuracy, 1)} · confiança mín. {pct(m.threshold ?? 0.55)} ·{" "}
+                  {m.selective_samples ?? 0} entradas testadas · treinado em {dayjs(m.trained_at).format("DD/MM HH:mm")}
                 </Text>
-                <Text style={[styles.accText, { color: m.accuracy >= 0.55 ? colors.success : colors.warning }]}>
-                  {pct(m.accuracy, 1)}
-                </Text>
-              </View>
-              <View style={{ marginTop: spacing.sm }}>
-                <Bar value={m.accuracy} color={m.accuracy >= 0.55 ? colors.success : colors.warning} />
-              </View>
-              <Text style={styles.tiny}>
-                {m.samples} amostras · treinado em {dayjs(m.trained_at).format("DD/MM HH:mm")}
-              </Text>
-            </Card>
-          ))
+              </Card>
+            );
+          })
         )}
 
         <SectionTitle title="Desempenho das entradas" />
@@ -134,11 +148,11 @@ export default function IAScreen() {
           </Text>
           <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
             {[
-              "RSI (14) — força e exaustão do movimento",
-              "MACD (12, 26, 9) — momento e cruzamentos",
-              "EMA 9/21 — tendência de curtinho",
-              "Bandas de Bollinger — pressão de preço",
-              "ATR + Estocástico — volatilidade e reversão",
+              "3 modelos votando juntos: rede neural, gradient boosting e regressão logística",
+              "RSI, MACD, EMA 9/21/50, Bollinger, ATR, Estocástico e ADX",
+              "Confirmação de tendência no tempo gráfico de 15 minutos",
+              "Confiança mínima calibrada por par em dados que a IA nunca viu",
+              "Só opera pares com acerto filtrado ≥ 56% (o equilíbrio com payout de 85% é ~54%)",
             ].map((line) => (
               <View key={line} style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
                 <MaterialDesignIcons name="flash-outline" size={13} color={colors.brandPrimary} />

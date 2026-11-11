@@ -15,7 +15,14 @@ async function handle<T>(response: Response): Promise<T> {
         // erro de validação do FastAPI: mostra o campo e a mensagem de forma legível
         const first = body.detail[0];
         const field = (first.loc ?? []).filter((l: string) => l !== "body").join(".");
-        detail = field ? `Valor inválido em ${field}: ${first.msg}` : `Valor inválido: ${first.msg}`;
+        const msg = String(first.msg ?? "")
+          .replace("Input should be greater than or equal to", "deve ser maior ou igual a")
+          .replace("Input should be less than or equal to", "deve ser menor ou igual a")
+          .replace("Input should be greater than", "deve ser maior que")
+          .replace("Input should be less than", "deve ser menor que")
+          .replace("Input should be a valid number", "deve ser um número válido")
+          .replace("Field required", "campo obrigatório");
+        detail = field ? `Valor inválido em ${field}: ${msg}` : `Valor inválido: ${msg}`;
       }
     } catch {
       // mantém o detalhe padrão

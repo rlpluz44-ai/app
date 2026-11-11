@@ -17,8 +17,11 @@ PAIRS = {
 }
 
 # pares OTC da IQ Option (feed sintético da corretora, disponível fora do horário
-# do mercado comum) — só funcionam com a corretora conectada
-OTC_PAIRS = {f"{k}-OTC": f"{v[:-2]}-OTC" for k, v in PAIRS.items()}
+# do mercado comum) — só os suportados pela biblioteca; requerem corretora conectada
+OTC_PAIRS = {
+    f"{p}-OTC": f"{p}-OTC"
+    for p in ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"]
+}
 VALID_PAIRS = {**PAIRS, **OTC_PAIRS}
 
 TIMEFRAMES = {"1m": ("1m", "7d"), "5m": ("5m", "30d"), "15m": ("15m", "60d")}
@@ -39,6 +42,10 @@ FEATURES = [
     "stoch_d",
     "ret1",
     "ret3",
+    "ema50_diff",
+    "adx",
+    "rsi_slope",
+    "body_ratio",
 ]
 
 _cache: dict[str, tuple[float, pd.DataFrame]] = {}
@@ -65,7 +72,13 @@ async def get_candles(pair: str, timeframe: str) -> pd.DataFrame:
     if cached and time.monotonic() - cached[0] < CACHE_TTL:
         return cached[1]
     interval, period = TIMEFRAMES.get(timeframe, TIMEFRAMES["5m"])
-    df = await asyncio.to_thread(_download, pair, interval, period)
+    try:
+        df = await asyncio.to_thread(_download, pair, interval, period)
+    except Exception:
+        # feed instável: usa o último dado válido (o filtro de frescor evita sinais com dado velho)
+        if cached:
+            return cached[1]
+        raise
     _cache[key] = (time.monotonic(), df)
     return df
 
@@ -109,6 +122,21 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     out["ret1"] = close.pct_change(1)
     out["ret3"] = close.pct_change(3)
+
+    out["ema50_diff"] = close / close.ewm(span=50, adjust=False).mean() - 1
+    out["rsi_slope"] = out["rsi"].diff(3)
+    out["body_ratio"] = (close - out["Open"]) / (high - low).replace(0, np.nan)
+
+    # ADX (força da tendência)
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    atr14 = tr.ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan)
+    plus_di = 100 * plus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr14
+    minus_di = 100 * minus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr14
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    out["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
     return out
 
 
@@ -134,6 +162,7 @@ def latest_snapshot(df: pd.DataFrame, timeframe: str = "5m") -> dict:
             "macd_hist": float(f"{feats['macd_hist']:.6f}"),
             "stoch_k": round(feats["stoch_k"], 1),
             "ema_trend": "alta" if feats["ema9_diff"] > 0 else "baixa",
+            "adx": round(feats["adx"], 1),
             "atr_pct": round(feats["atr_norm"] * 100, 3),
         },
     }
