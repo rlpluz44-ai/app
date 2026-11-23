@@ -1,4 +1,8 @@
 import asyncio
+import logging
+
+
+logger = logging.getLogger(__name__)
 
 
 class BrokerError(Exception):
@@ -18,6 +22,8 @@ class BrokerManager:
         self.client = None
         self.connected = False
         self.last_error: str | None = None
+        self.suspended_pairs: set[str] = set()
+        self.auto_reconnect = False
         self.lock = asyncio.Lock()
 
     async def connect(self, email: str, password: str, mode: str) -> float:
@@ -54,10 +60,13 @@ class BrokerManager:
             self.email, self._password, self.mode = email, password, mode
             self.client = client
             self.connected = True
+            self.auto_reconnect = True
+            self.suspended_pairs.clear()
             self.last_error = None
+            await self._persist_credentials()
             return float(await asyncio.to_thread(client.get_balance))
 
-    async def disconnect(self):
+    async def disconnect(self, clear_credentials: bool = True):
         async with self.lock:
             if self.client:
                 try:
@@ -68,12 +77,115 @@ class BrokerManager:
             self.email = None
             self._password = None
             self.connected = False
+            self.suspended_pairs.clear()
+            self.auto_reconnect = False
+            if clear_credentials:
+                await self._clear_credentials()
 
     async def change_mode(self, mode: str):
         async with self.lock:
             if self.client and self.connected:
                 await asyncio.to_thread(self.client.change_balance, mode)
             self.mode = mode
+
+    async def _persist_credentials(self):
+        if not self.email or not self._password:
+            return
+        try:
+            from dbx import db
+            await db.state.update_one(
+                {"_id": "broker_credentials"},
+                {"$set": {"email": self.email, "password": self._password, "mode": self.mode}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.warning("não foi possível persistir credenciais da corretora: %s", exc)
+
+    async def _clear_credentials(self):
+        try:
+            from dbx import db
+            await db.state.delete_one({"_id": "broker_credentials"})
+        except Exception as exc:
+            logger.warning("não foi possível remover credenciais da corretora: %s", exc)
+
+    async def restore_credentials(self):
+        try:
+            from dbx import db
+            cred = await db.state.find_one({"_id": "broker_credentials"}, {"_id": 0})
+        except Exception as exc:
+            logger.warning("não foi possível restaurar conexão da corretora: %s", exc)
+            return False
+        if not cred:
+            return False
+        email = str(cred.get("email") or "")
+        password = str(cred.get("password") or "")
+        mode = str(cred.get("mode") or "PRACTICE")
+        if not email or not password:
+            return False
+        try:
+            await self.connect(email, password, mode)
+            return True
+        except BrokerError as exc:
+            self.last_error = str(exc)
+            return False
+
+    async def ensure_connected(self):
+        if self.connected and self.client:
+            try:
+                ok = await asyncio.wait_for(
+                    asyncio.to_thread(self.client.check_connect), timeout=15
+                )
+                if ok:
+                    return True
+            except Exception:
+                pass
+            self.connected = False
+            self.client = None
+        if not self.auto_reconnect:
+            restored = await self.restore_credentials()
+            if not restored:
+                return False
+        try:
+            await self.connect(self.email or "", self._password or "", self.mode)
+            return True
+        except (BrokerError, Exception) as exc:
+            self.last_error = str(exc)
+            return False
+
+    async def refresh_available_pairs(self, pairs: list[str]) -> set[str]:
+        if not self.connected or not self.client:
+            return set()
+        async with self.lock:
+            try:
+                open_time = await asyncio.wait_for(
+                    asyncio.to_thread(self.client.get_all_open_time), timeout=30
+                )
+            except Exception as exc:
+                logger.warning("não foi possível consultar ativos disponíveis: %s", exc)
+                return set(p for p in pairs if p not in self.suspended_pairs)
+
+            def flatten(node, prefix=""):
+                found = {}
+                if isinstance(node, dict):
+                    for key, value in node.items():
+                        name = str(key).replace(" ", "")
+                        if isinstance(value, dict) and "open" in value:
+                            found[name.upper()] = bool(value["open"])
+                        found.update(flatten(value, name))
+                return found
+
+            available_by_name = flatten(open_time)
+            available = set()
+            for pair in pairs:
+                names = {pair.upper(), pair.replace("-OTC", "").upper()}
+                states = [available_by_name[name] for name in names if name in available_by_name]
+                if states:
+                    if any(states):
+                        available.add(pair)
+                        self.suspended_pairs.discard(pair)
+                    else:
+                        self.suspended_pairs.add(pair)
+            return available
 
     async def balance(self) -> float:
         if not self.connected or not self.client:
@@ -87,13 +199,61 @@ class BrokerManager:
     async def buy(self, pair: str, direction: str, amount: float, expiry_minutes: int) -> str:
         if not self.connected or not self.client:
             raise BrokerError("Corretora não conectada")
+        if pair in self.suspended_pairs:
+            message = f"Ativo {pair} suspenso pela corretora; entrada não enviada"
+            self.last_error = message
+            raise BrokerError(message)
         async with self.lock:
-            ok, order_id = await asyncio.to_thread(
-                self.client.buy, amount, pair, direction.lower(), expiry_minutes
-            )
+            try:
+                if not await asyncio.to_thread(self.client.check_connect):
+                    self.connected = False
+                    self.last_error = "Conexão com a corretora perdida"
+                    raise BrokerError(self.last_error)
+                ok, order_id = await asyncio.to_thread(
+                    self.client.buy, amount, pair, direction.lower(), expiry_minutes
+                )
+            except BrokerError:
+                raise
+            except Exception as exc:
+                self.last_error = f"Falha ao enviar ordem à IQ Option: {exc}"
+                raise BrokerError(self.last_error) from exc
             if not ok or not order_id:
-                raise BrokerError(f"Ordem rejeitada pela corretora: {order_id}")
+                raw_message = str(order_id or "")
+                unavailable_markers = (
+                    "suspended",
+                    "suspenso",
+                    "not available at the moment",
+                    "asset is not available",
+                    "ativo indisponível",
+                    "temporarily unavailable",
+                    "indisponível",
+                )
+                raw_lower = raw_message.lower()
+                if any(marker in raw_lower for marker in unavailable_markers):
+                    self.suspended_pairs.add(pair)
+                    self.last_error = self.format_broker_error(raw_message, pair)
+                else:
+                    self.last_error = self.format_broker_error(raw_message, pair)
+                raise BrokerError(self.last_error)
+            self.last_error = None
             return str(order_id)
+
+    def format_broker_error(self, raw_message: str, pair: str | None = None) -> str:
+        raw = str(raw_message or "")
+        raw_lower = raw.lower()
+        if "insufficient" in raw_lower or "saldo insuficiente" in raw_lower:
+            return "Saldo insuficiente na corretora para esta entrada"
+        if "not available at the moment" in raw_lower or "asset is not available" in raw_lower:
+            asset = f" {pair}" if pair else ""
+            return f"Ativo{asset} indisponível no momento pela corretora; entrada não enviada"
+        if "suspended" in raw_lower or "suspenso" in raw_lower:
+            asset = f" {pair}" if pair else ""
+            return f"Ativo{asset} suspenso pela corretora; entrada não enviada"
+        if "invalid_credentials" in raw_lower or "wrong credentials" in raw_lower:
+            return "E-mail ou senha incorretos"
+        if not raw:
+            return "Ordem rejeitada pela corretora"
+        return f"Ordem rejeitada pela corretora: {raw}"
 
     async def result(self, order_id: str) -> float:
         if not self.connected or not self.client:
@@ -105,7 +265,7 @@ class BrokerManager:
                 )
             )
 
-    async def candles(self, pair: str, count: int = 120, size: int = 300):
+    async def candles(self, pair: str, count: int = 120, size: int = 300, include_forming: bool = False):
         """Candles direto do feed da corretora (necessário para pares OTC).
         size em segundos por vela (300 = 5 min)."""
         import time as _time
@@ -139,8 +299,7 @@ class BrokerManager:
             raise BrokerError(f"Candles insuficientes para {pair}")
         df = pd.DataFrame(rows).set_index("ts").sort_index()
         df = df[~df.index.duplicated(keep="last")]
-        # descarta a vela ainda em formação
-        return df.iloc[:-1]
+        return df if include_forming else df.iloc[:-1]
 
 
 broker_manager = BrokerManager()

@@ -8,11 +8,13 @@ import { Platform, Pressable, RefreshControl, ScrollView, Switch, Text, View } f
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { apiGet, apiPost, apiPut } from "@/src/api";
+import { AgonLogo } from "@/src/components/agon-logo";
+import { CandleMonitor } from "@/src/components/candle-monitor";
 import { useToast } from "@/src/components/toast";
 import { Badge, Bar, Button, Card, Chip, SectionTitle, Sparkline, StatTile } from "@/src/components/ui";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
-import type { AppConfig, BrokerStatus, Direction, Quote, Signal, Stats, Trade } from "@/src/types";
+import type { AppConfig, BrokerStatus, Candle, Direction, Quote, Signal, Stats, Trade } from "@/src/types";
 import { money, pct, price, signedMoney } from "@/src/utils/format";
 
 const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
@@ -25,16 +27,17 @@ function tradeBadge(t: Trade): { label: string; kind: "success" | "error" | "war
   return { label: "CONFERIR", kind: "warning" };
 }
 
-function scheduleState(cfg: AppConfig | undefined): { open: boolean; label: string } {
+function scheduleState(cfg: AppConfig | undefined, brokerConnected: boolean): { open: boolean; label: string } {
   if (!cfg?.schedule_enabled) return { open: true, label: "24 horas" };
   const opts = { timeZone: "America/Sao_Paulo" } as const;
   const hm = new Date().toLocaleTimeString("pt-BR", { ...opts, hour: "2-digit", minute: "2-digit", hour12: false });
   const wd = new Date().toLocaleDateString("en-US", { ...opts, weekday: "short" });
   const weekend = wd.startsWith("Sat") || wd.startsWith("Sun");
-  if (weekend) return { open: false, label: "segunda 09:00" };
+  const weekendOtcEnabled = weekend && brokerConnected && cfg.pairs.some((pair) => pair.endsWith("-OTC"));
+  if (weekend && !weekendOtcEnabled) return { open: false, label: "segunda 07:00" };
   if (cfg.schedule.some((w) => w.start <= hm && hm < w.end)) return { open: true, label: "agora" };
   const next = cfg.schedule.find((w) => w.start > hm);
-  return { open: false, label: next ? `hoje às ${next.start}` : "segunda às 09:00" };
+  return { open: false, label: next ? `hoje às ${next.start}` : "segunda às 07:00" };
 }
 
 export default function PainelScreen() {
@@ -45,8 +48,16 @@ export default function PainelScreen() {
   const toast = useToast();
   const qc = useQueryClient();
   const [manualPair, setManualPair] = useState<string>("EURUSD");
+  const [chartPair, setChartPair] = useState<string>("EURUSD");
 
   const configQ = useQuery({ queryKey: ["config"], queryFn: () => apiGet<AppConfig>("/config") });
+  const candlePair = configQ.data?.pairs.includes(chartPair) ? chartPair : configQ.data?.pairs[0] ?? chartPair;
+  const candleTimeframe = configQ.data?.timeframe ?? "5m";
+  const candlesQ = useQuery({
+    queryKey: ["candles", candlePair, candleTimeframe],
+    queryFn: () => apiGet<Candle[]>(`/market/candles?pair=${encodeURIComponent(candlePair)}&timeframe=${candleTimeframe}&limit=48`),
+    refetchInterval: 10000,
+  });
   const statsQ = useQuery({ queryKey: ["stats"], queryFn: () => apiGet<Stats>("/stats"), refetchInterval: 10000 });
   const signalsQ = useQuery({
     queryKey: ["signals"],
@@ -90,8 +101,8 @@ export default function PainelScreen() {
     }
   }, [stats?.recent_trades, toast]);
 
-  const pending = useMemo(
-    () => (signalsQ.data ?? []).filter((s) => s.status === "pending").slice(0, 8),
+  const signalFeed = useMemo(
+    () => (signalsQ.data ?? []).filter((s) => s.status === "pending" || s.status === "executed").slice(0, 8),
     [signalsQ.data],
   );
 
@@ -112,19 +123,26 @@ export default function PainelScreen() {
     onError: (e: Error) => toast.show(e.message, "error"),
   });
 
-  const refreshing = statsQ.isRefetching || signalsQ.isRefetching;
+  const refreshing = statsQ.isRefetching || signalsQ.isRefetching || candlesQ.isRefetching;
   const onRefresh = () => {
     statsQ.refetch();
     signalsQ.refetch();
+    candlesQ.refetch();
     quotesQ.refetch();
     brokerQ.refetch();
   };
 
   const selectedQuote = quotesQ.data?.[manualPair];
   const marketOpen = Object.values(quotesQ.data ?? {}).some((q) => q.fresh);
-  const schedule = scheduleState(cfg);
+  const schedule = scheduleState(cfg, !!broker?.connected);
   const scheduleOpen = schedule.open;
   const scheduleLabel = schedule.open ? "agora" : schedule.label;
+  const hasOtcPair = cfg?.pairs.some((pair) => pair.endsWith("-OTC")) ?? false;
+  const engineLabel = !cfg?.auto_trade ? "PAUSADO" : scheduleOpen ? "MONITORANDO" : "FORA DA JANELA";
+  const profitTarget = cfg?.daily_profit_target ?? 0;
+  const targetProgress = profitTarget > 0
+    ? Math.max(0, Math.min(1, (stats?.daily_pl ?? 0) / profitTarget))
+    : 0;
   const bottomPad = (usesNativeTabs ? insets.bottom : 0) + spacing.xxxl;
 
   return (
@@ -140,19 +158,14 @@ export default function PainelScreen() {
       >
         {/* Cabeçalho */}
         <View style={styles.header}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.brandTitle}>
-              NEUROTRADE <Text style={{ color: colors.brandPrimary }}>AI</Text>
-            </Text>
-            <Text style={styles.headerSub}>Trading automático com IA · Forex</Text>
-          </View>
+          <AgonLogo />
           <View
             testID="broker-status-pill"
             style={[styles.connPill, { borderColor: broker?.connected ? colors.success : colors.border }]}
           >
             <View style={[styles.connDot, { backgroundColor: broker?.connected ? colors.success : colors.muted }]} />
             <Text style={styles.connText}>
-              {broker?.connected ? `IQ Option · ${broker.mode === "REAL" ? "REAL" : "DEMO"}` : "Modo simulado"}
+              {broker?.connected ? `IQ Option · ${broker.mode === "REAL" ? "REAL" : "DEMO"}` : "Corretora desconectada"}
             </Text>
           </View>
         </View>
@@ -161,7 +174,9 @@ export default function PainelScreen() {
           <View style={styles.closedBanner} testID="market-closed-banner">
             <MaterialDesignIcons name="information-outline" size={16} color={colors.warning} />
             <Text style={styles.closedText}>
-              Mercado forex fechado (fim de semana). As entradas automáticas retomam quando o mercado abrir.
+              Mercado Forex fechado no fim de semana. {broker?.connected && hasOtcPair
+                ? "O robô pode operar apenas pares OTC dentro do horário configurado."
+                : "Para operar OTC, conecte a IQ Option e selecione ao menos um par OTC."}
             </Text>
           </View>
         )}
@@ -183,7 +198,7 @@ export default function PainelScreen() {
           >
             <MaterialDesignIcons name="information-outline" size={16} color={colors.info} />
             <Text style={[styles.closedText, { color: colors.info }]}>
-              IQ Option desconectada — entradas em modo simulado. Toque para reconectar sua conta.
+              IQ Option desconectada — entradas automáticas pausadas. Toque para reconectar sua conta.
             </Text>
           </Pressable>
         )}
@@ -204,78 +219,164 @@ export default function PainelScreen() {
           </View>
         )}
 
-        {/* Banca */}
-        <Card>
-          <View style={styles.bankRow}>
+        {/* Conta e performance */}
+        <Card style={styles.accountCard}>
+          <View style={styles.accountTop}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.label}>{stats?.simulated === false ? "BANCA" : "BANCA (SIMULADA)"}</Text>
+              <Text style={styles.label}>{stats?.simulated === false ? "SALDO NA CORRETORA" : "BANCA SIMULADA"}</Text>
               <Text style={styles.bankValue} testID="bankroll-value">
                 {money(stats?.balance)}
               </Text>
+              <Text style={styles.accountCaption}>
+                {broker?.connected ? `IQ Option · ${broker.mode === "REAL" ? "Conta real" : "Conta demo"}` : "Feed de mercado · simulação"}
+              </Text>
             </View>
-            <View style={{ alignItems: "flex-end", gap: 2 }}>
+            <View style={[styles.engineStatus, { borderColor: cfg?.auto_trade && scheduleOpen ? colors.success : colors.border }]}>
+              <View style={[styles.engineDot, { backgroundColor: cfg?.auto_trade && scheduleOpen ? colors.success : colors.warning }]} />
+              <Text style={[styles.engineStatusText, { color: cfg?.auto_trade && scheduleOpen ? colors.success : colors.warning }]}>
+                {engineLabel}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.metricGrid}>
+            <View style={styles.metricCell}>
+              <Text style={styles.label}>P/L HOJE</Text>
               <Text
-                style={[styles.plValue, { color: (stats?.daily_pl ?? 0) >= 0 ? colors.success : colors.error }]}
+                style={[styles.metricValue, { color: (stats?.daily_pl ?? 0) >= 0 ? colors.success : colors.error }]}
                 testID="daily-pl-value"
               >
                 {signedMoney(stats?.daily_pl ?? 0)}
               </Text>
-              <Text style={styles.label}>P/L HOJE</Text>
+            </View>
+            <View style={styles.metricCell}>
+              <Text style={styles.label}>OPERAÇÕES ABERTAS</Text>
+              <Text style={styles.metricValue}>{String(stats?.open_trades ?? 0)}</Text>
+            </View>
+            <View style={[styles.metricCell, styles.metricCellLast]}>
+              <Text style={styles.label}>WIN RATE</Text>
+              <Text style={styles.metricValue}>{pct(stats?.win_rate)}</Text>
             </View>
           </View>
-          <Sparkline values={stats?.equity_curve ?? []} />
-          <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: spacing.md }}>
-            <StatTile label="WIN RATE" value={pct(stats?.win_rate)} testID="win-rate-tile" />
-            <StatTile label="RESULTADO" value={`${stats?.wins ?? 0}W / ${stats?.losses ?? 0}L`} />
-            <StatTile label="ABERTAS" value={String(stats?.open_trades ?? 0)} />
-          </View>
-        </Card>
 
-        {/* Execução automática */}
-        <Card style={{ marginTop: spacing.md }}>
-          <View style={{ flexDirection: "row", alignItems: "center" }}>
-            <View style={{ flex: 1, paddingRight: spacing.md }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
-                <MaterialDesignIcons name="robot" size={18} color={colors.brandPrimary} />
-                <Text style={styles.cardTitle} testID="auto-trade-title">
-                  Execução automática
+          {profitTarget > 0 && (
+            <View style={styles.targetBlock}>
+              <View style={styles.targetHeader}>
+                <Text style={styles.label}>META DIÁRIA</Text>
+                <Text style={styles.targetValue}>
+                  {money(stats?.daily_pl ?? 0)} <Text style={styles.targetMuted}>/ {money(profitTarget)}</Text>
                 </Text>
               </View>
-              <Text style={styles.sub}>
-                A IA envia entradas à corretora ao detectar {Math.round((cfg?.min_confidence ?? 0.62) * 100)}% de
-                confiança
-              </Text>
+              <Bar value={targetProgress} color={colors.success} />
             </View>
-            <View style={styles.switchHit}>
-            <Switch
-              testID="auto-trade-switch"
-              value={!!cfg?.auto_trade}
-              onValueChange={(v) => updateConfig.mutate({ auto_trade: v })}
-              trackColor={{ false: colors.surfaceTertiary, true: colors.success }}
-              thumbColor="#FFFFFF"
-              ios_backgroundColor={colors.surfaceTertiary}
-            />
+          )}
+
+          <Sparkline values={stats?.equity_curve ?? []} />
+        </Card>
+
+        {/* Controle do motor */}
+        <Card style={styles.motorCard}>
+          <View style={styles.motorHeader}>
+            <View style={[styles.motorIcon, { backgroundColor: colors.brandTertiary }]}>
+              <MaterialDesignIcons name="robot-outline" size={19} color={colors.brandPrimary} />
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.cardTitle} testID="auto-trade-title">Agon</Text>
+              <Text style={styles.sub}>Seleciona o melhor sinal aprovado pelos filtros neurais</Text>
+            </View>
+            <Pressable
+              testID="auto-trade-switch-hit"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: !!cfg?.auto_trade }}
+              onPress={() => updateConfig.mutate({ auto_trade: !cfg?.auto_trade })}
+              style={styles.switchHit}
+            >
+              <Switch
+                testID="auto-trade-switch"
+                value={!!cfg?.auto_trade}
+                onValueChange={(v) => updateConfig.mutate({ auto_trade: v })}
+                trackColor={{ false: colors.surfaceTertiary, true: colors.success }}
+                thumbColor="#FFFFFF"
+                ios_backgroundColor={colors.surfaceTertiary}
+              />
+            </Pressable>
+          </View>
+          <View style={styles.motorDetails}>
+            <View style={styles.detailItem}>
+              <Text style={styles.detailLabel}>VELA</Text>
+              <Text style={styles.detailValue}>{cfg?.timeframe ?? "1m"}</Text>
+            </View>
+            <View style={styles.detailDivider} />
+            <View style={styles.detailItem}>
+              <Text style={styles.detailLabel}>EXPIRAÇÃO</Text>
+              <Text style={styles.detailValue}>{cfg?.expiry_minutes ?? 1} min</Text>
+            </View>
+            <View style={styles.detailDivider} />
+            <View style={styles.detailItem}>
+              <Text style={styles.detailLabel}>JANELA</Text>
+              <Text style={styles.detailValue}>{cfg?.schedule_enabled ? "07:00–23:00" : "24h"}</Text>
             </View>
           </View>
         </Card>
 
-        {/* Sinais ativos */}
+        <SectionTitle title="Monitor de velas" />
+        <Card>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: spacing.sm, paddingBottom: spacing.md }}
+          >
+            {(cfg?.pairs.length ? cfg.pairs : [candlePair]).map((pair) => (
+              <Chip
+                key={pair}
+                testID={`candle-pair-${pair}`}
+                label={pair}
+                active={pair === candlePair}
+                onPress={() => setChartPair(pair)}
+              />
+            ))}
+          </ScrollView>
+          <CandleMonitor
+            pair={candlePair}
+            timeframe={candleTimeframe}
+            candles={candlesQ.data ?? []}
+            signals={signalsQ.data ?? []}
+            trades={stats?.recent_trades ?? []}
+            updatedAt={candlesQ.dataUpdatedAt}
+            loading={candlesQ.isLoading}
+            error={candlesQ.error instanceof Error ? candlesQ.error.message : null}
+          />
+        </Card>
+
+        <View style={styles.performanceTiles}>
+          <StatTile label="WINS" value={String(stats?.wins ?? 0)} valueColor={colors.success} />
+          <StatTile label="LOSSES" value={String(stats?.losses ?? 0)} valueColor={colors.error} />
+          <StatTile label="TOTAL" value={String(stats?.total ?? 0)} />
+        </View>
+
+        {/* Sinais e execuções */}
         <SectionTitle
-          title="Sinais ativos"
+          title="Sinais e execuções"
           action={
             <Pressable testID="see-signals-button" onPress={() => router.push("/sinais")}>
               <Text style={styles.linkText}>Ver todos</Text>
             </Pressable>
           }
         />
-        {pending.length > 0 ? (
+        {signalFeed.length > 0 ? (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={{ gap: spacing.md, paddingHorizontal: 2 }}
           >
-            {pending.map((s) => {
+            {signalFeed.map((s) => {
               const isCall = s.direction === "CALL";
+              const executed = s.status === "executed";
+              const executionLabel = s.broker === "iqoption"
+                ? `ORDEM ACEITA · ${s.mode === "REAL" ? "REAL" : "DEMO"}`
+                : s.broker === "simulated"
+                  ? "ENTRADA SIMULADA"
+                  : "ENTRADA EXECUTADA";
               return (
                 <Pressable
                   key={s.signal_id}
@@ -291,20 +392,26 @@ export default function PainelScreen() {
                       color={isCall ? colors.success : colors.error}
                     />
                   </View>
-                  <Bar value={s.confidence} color={isCall ? colors.success : colors.error} />
+                  <Bar
+                    value={executed ? 1 : s.confidence}
+                    color={executed ? colors.success : isCall ? colors.success : colors.error}
+                  />
                   <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                    <Text style={styles.tiny}>{pct(s.confidence)} confiança</Text>
+                    <Text style={[styles.tiny, executed && { color: colors.success }]}>
+                      {executed ? executionLabel : `${pct(s.confidence)} confiança`}
+                    </Text>
                     <Text style={styles.tiny}>{dayjs(s.created_at).format("HH:mm")}</Text>
                   </View>
+                  {executed && s.broker === "iqoption" && s.order_id ? (
+                    <Text style={styles.tiny}>Ordem {s.order_id}</Text>
+                  ) : null}
                 </Pressable>
               );
             })}
           </ScrollView>
         ) : (
           <Card>
-            <Text style={styles.empty}>
-              Nenhum sinal neural ativo no momento. A rede está aguardando oscilação de mercado.
-            </Text>
+            <Text style={styles.empty}>Aguardando um novo sinal neural válido para a próxima entrada.</Text>
           </Card>
         )}
 
@@ -354,7 +461,7 @@ export default function PainelScreen() {
             />
           </View>
           <Text style={styles.hint}>
-            Entrada de {money(cfg?.stake ?? 0)} com expiração de {cfg?.expiry_minutes ?? 5} min. Ajuste em Ajustes.
+            Entrada de {money(cfg?.stake ?? 0)} com expiração de {cfg?.expiry_minutes ?? 1} min. Ajuste em Ajustes.
           </Text>
         </Card>
 
@@ -404,9 +511,7 @@ export default function PainelScreen() {
 
 const useStyles = makeStyles((colors) => ({
   screen: { flex: 1, backgroundColor: colors.surface },
-  header: { flexDirection: "row", alignItems: "flex-start", marginBottom: spacing.lg, gap: spacing.sm },
-  brandTitle: { color: colors.onSurface, fontSize: 24, fontWeight: "900", letterSpacing: 0.5 },
-  headerSub: { color: colors.muted, fontSize: 12, marginTop: 2 },
+  header: { flexDirection: "row", alignItems: "center", marginBottom: spacing.lg, gap: spacing.sm },
   connPill: {
     flexDirection: "row",
     alignItems: "center",
@@ -421,6 +526,50 @@ const useStyles = makeStyles((colors) => ({
   connDot: { width: 7, height: 7, borderRadius: 4 },
   connText: { color: colors.onSurfaceSecondary, fontSize: 11, fontWeight: "600" },
   switchHit: { minWidth: 52, minHeight: 44, alignItems: "center", justifyContent: "center" },
+  accountCard: { borderColor: colors.border, padding: spacing.lg },
+  accountTop: { flexDirection: "row", alignItems: "center", gap: spacing.md },
+  accountCaption: { color: colors.muted, fontSize: 11, marginTop: spacing.xs },
+  engineStatus: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: radius.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  engineDot: { width: 7, height: 7, borderRadius: 4 },
+  engineStatusText: { fontSize: 10, fontWeight: "800" },
+  metricGrid: {
+    flexDirection: "row",
+    marginTop: spacing.lg,
+    paddingTop: spacing.md,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+  },
+  metricCell: { flex: 1, minWidth: 0, paddingRight: spacing.sm },
+  metricCellLast: { paddingRight: 0, alignItems: "flex-end" },
+  metricValue: { color: colors.onSurface, fontSize: 14, fontWeight: "800", marginTop: 6 },
+  targetBlock: { marginTop: spacing.lg, gap: spacing.sm },
+  targetHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: spacing.sm },
+  targetValue: { color: colors.success, fontSize: 12, fontWeight: "800" },
+  targetMuted: { color: colors.muted, fontWeight: "600" },
+  motorCard: { marginTop: spacing.md, borderColor: colors.border },
+  motorHeader: { flexDirection: "row", alignItems: "center", gap: spacing.md },
+  motorIcon: { width: 40, height: 40, borderRadius: radius.md, alignItems: "center", justifyContent: "center" },
+  motorDetails: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: spacing.md,
+    paddingTop: spacing.md,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+  },
+  detailItem: { flex: 1, minWidth: 0, gap: 4 },
+  detailLabel: { color: colors.muted, fontSize: 9, fontWeight: "700" },
+  detailValue: { color: colors.onSurfaceSecondary, fontSize: 11, fontWeight: "700" },
+  detailDivider: { width: 1, height: 26, backgroundColor: colors.divider, marginHorizontal: spacing.sm },
+  performanceTiles: { flexDirection: "row", gap: spacing.sm, marginTop: spacing.md },
   closedBanner: {
     flexDirection: "row",
     alignItems: "center",

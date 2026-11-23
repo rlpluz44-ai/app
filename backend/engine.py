@@ -8,22 +8,24 @@ import dbx
 import market
 import neural
 from broker import BrokerError, broker_manager
-from models import AppConfig, NeuralModel, Signal, Trade, utcnow
+from models import DEFAULT_PAIRS, AppConfig, NeuralModel, Signal, Trade, utcnow
 
 logger = logging.getLogger(__name__)
 
 TICK_SECONDS = 20
+AUTO_TRAIN_CHECK_SECONDS = 3600
+AUTO_TRAIN_MAX_AGE = timedelta(hours=24)
 BRT = ZoneInfo("America/Sao_Paulo")
 _training = {"running": False, "progress": "inativo"}
 
 
-def schedule_ok(cfg: AppConfig) -> bool:
-    """Agenda de operação: segunda a sexta, janelas no horário de Brasília."""
+def schedule_ok(cfg: AppConfig, allow_weekend_otc: bool = False, now: datetime | None = None) -> bool:
+    """Respeita as janelas nos dias úteis e permite OTC conectado 24h no fim de semana."""
     if not cfg.schedule_enabled:
         return True
-    now = datetime.now(BRT)
+    now = now or datetime.now(BRT)
     if now.weekday() >= 5:  # sábado=5, domingo=6
-        return False
+        return allow_weekend_otc
     hm = now.strftime("%H:%M")
     return any(str(w.get("start", "")) <= hm < str(w.get("end", "")) for w in (cfg.schedule or []))
 
@@ -34,7 +36,22 @@ async def get_config() -> AppConfig:
         cfg = AppConfig()
         await save_config(cfg)
         return cfg
-    return AppConfig.from_mongo(doc)
+    cfg = AppConfig.from_mongo(doc)
+    legacy_default_schedule = [
+        {"start": "09:00", "end": "11:00"},
+        {"start": "14:00", "end": "18:00"},
+        {"start": "20:00", "end": "22:00"},
+    ]
+    changed = False
+    if cfg.schedule == legacy_default_schedule:
+        cfg.schedule[0]["start"] = "07:00"
+        changed = True
+    if cfg.pairs == ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]:
+        cfg.pairs = list(DEFAULT_PAIRS)
+        changed = True
+    if changed:
+        await save_config(cfg)
+    return cfg
 
 
 async def save_config(cfg: AppConfig) -> AppConfig:
@@ -78,6 +95,14 @@ def horizon_for(cfg: AppConfig) -> int:
     return max(1, round(cfg.expiry_minutes / tf_min))
 
 
+def candle_size_seconds(timeframe: str) -> int:
+    return market.TF_MINUTES.get(timeframe, 5) * 60
+
+
+def pairs_for_session(pairs: list[str], weekend: bool) -> list[str]:
+    return [pair for pair in pairs if not weekend or pair.endswith("-OTC")]
+
+
 def next_amount(cfg: AppConfig, pair: str) -> float:
     if cfg.soros_enabled:
         return round(cfg.stake + _soros.get(pair, 0.0), 2)
@@ -85,10 +110,9 @@ def next_amount(cfg: AppConfig, pair: str) -> float:
 
 
 async def risk_ok(cfg: AppConfig, amount: float | None = None) -> tuple[bool, str]:
+    if not broker_manager.connected:
+        return False, "IQ Option desconectada; ordens simuladas estão desativadas"
     amt = amount if amount is not None else cfg.stake
-    open_count = await dbx.db.trades.count_documents({"status": "open"})
-    if open_count >= cfg.max_open_trades:
-        return False, "limite de entradas simultâneas"
     pl = await settled_today_pl()
     if pl <= -abs(cfg.max_daily_loss):
         return False, "perda máxima diária atingida"
@@ -96,8 +120,13 @@ async def risk_ok(cfg: AppConfig, amount: float | None = None) -> tuple[bool, st
         return False, "meta de lucro diário atingida"
     if amt <= 0 or amt > cfg.bankroll:
         return False, "valor de entrada inválido para a banca"
-    if not broker_manager.connected and amt > await simulated_balance(cfg):
-        return False, "saldo simulado insuficiente — ajuste a banca em Ajustes"
+    try:
+        broker_balance = await broker_manager.balance()
+    except Exception as exc:
+        logger.warning("saldo da corretora indisponível; entrada bloqueada: %s", exc)
+        return False, "não foi possível confirmar o saldo da corretora"
+    if amt > broker_balance:
+        return False, "saldo insuficiente na corretora"
     return True, ""
 
 
@@ -105,23 +134,38 @@ async def open_trade(
     cfg: AppConfig, pair: str, direction: str, signal_id: str | None = None, amount: float | None = None
 ) -> Trade:
     amt = amount if amount is not None else cfg.stake
-    is_otc = pair.endswith("-OTC")
-    if broker_manager.connected:
-        order_id = await broker_manager.buy(pair, direction, amt, cfg.expiry_minutes)
-        broker_name, mode, entry_price = "iqoption", cfg.account_mode, None
-    elif is_otc:
-        raise BrokerError("Pares OTC requerem conexão com a corretora (Ajustes → Corretora)")
-    else:
-        df = await market.get_candles(pair, cfg.timeframe)
-        snap = market.latest_snapshot(df, cfg.timeframe)
-        if not snap:
-            raise RuntimeError(f"Sem dados de preço para {pair}")
-        order_id, broker_name, mode, entry_price = None, "simulated", "SIMULATED", snap["price"]
+    if not broker_manager.connected:
+        raise BrokerError("IQ Option desconectada; ordens simuladas estão desativadas")
+
+    executed_pair = pair
+    try:
+        order_id = await broker_manager.buy(executed_pair, direction, amt, cfg.expiry_minutes)
+    except BrokerError as exc:
+        unavailable = any(marker in str(exc).lower() for marker in (
+            "suspenso", "indisponível", "not available", "suspended", "temporarily unavailable"
+        ))
+        fallback_pair = f"{pair}-OTC" if not pair.endswith("-OTC") else None
+        supported_otc = {"EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"}
+        if unavailable and fallback_pair and pair in supported_otc:
+            try:
+                await broker_manager.refresh_available_pairs([fallback_pair])
+            except Exception:
+                pass
+            if fallback_pair not in broker_manager.suspended_pairs:
+                logger.info("ativo %s indisponível; tentando fallback %s", pair, fallback_pair)
+                executed_pair = fallback_pair
+                order_id = await broker_manager.buy(executed_pair, direction, amt, cfg.expiry_minutes)
+            else:
+                raise
+        else:
+            raise
+
+    broker_name, mode, entry_price = "iqoption", cfg.account_mode, None
 
     trade = Trade(
         trade_id=str(uuid.uuid4()),
         signal_id=signal_id,
-        pair=pair,
+        pair=executed_pair,
         direction=direction,
         amount=amt,
         broker=broker_name,
@@ -140,6 +184,54 @@ async def open_trade(
         " · soros" if trade.soros_level else "",
     )
     return trade
+
+
+async def execute_auto_signal(cfg: AppConfig, signal: dict) -> bool:
+    if not cfg.auto_trade:
+        return False
+    amount = next_amount(cfg, signal["pair"])
+    ok, reason = await risk_ok(cfg, amount)
+    if not ok:
+        await dbx.db.signals.update_one(
+            {"signal_id": signal["signal_id"]}, {"$set": {"status": "no_trade"}}
+        )
+        logger.info("entrada automática bloqueada %s: %s", signal["pair"], reason)
+        return False
+    try:
+        trade = await open_trade(
+            cfg, signal["pair"], signal["direction"], signal_id=signal["signal_id"], amount=amount
+        )
+    except (BrokerError, RuntimeError) as exc:
+        logger.warning("auto-execução falhou %s: %s", signal["pair"], exc)
+        return False
+    await dbx.db.signals.update_one(
+        {"signal_id": signal["signal_id"]},
+        {
+            "$set": {
+                "status": "executed",
+                "trade_id": trade.trade_id,
+                "broker": trade.broker,
+                "mode": trade.mode,
+                "order_id": trade.order_id,
+            }
+        },
+    )
+    return True
+
+
+def best_signal(signals: list[dict]) -> dict | None:
+    candle_times = [signal.get("candle_at") for signal in signals if signal.get("candle_at") is not None]
+    if candle_times:
+        latest_candle = max(candle_times)
+        signals = [signal for signal in signals if signal.get("candle_at") == latest_candle]
+    return max(
+        signals,
+        key=lambda signal: (
+            signal.get("indicators", {}).get("origem") == "SCRIPT PANO+SETA ROXA",
+            float(signal["confidence"]),
+        ),
+        default=None,
+    )
 
 
 async def settle_trade(trade_doc: dict, cfg: AppConfig):
@@ -200,6 +292,8 @@ async def settle_trade(trade_doc: dict, cfg: AppConfig):
 async def tick():
     cfg = await get_config()
     now = utcnow()
+    brt_now = datetime.now(BRT)
+    weekend = brt_now.weekday() >= 5
 
     # 1) settle open trades whose expiry has passed
     open_docs = await dbx.db.trades.find({"status": "open"}).to_list(50)
@@ -219,32 +313,69 @@ async def tick():
     )
 
     # 2) geração de sinais — respeita o horário de operação (seg–sex, janelas configuradas)
-    if cfg.schedule_enabled and not schedule_ok(cfg):
+    weekend_otc_allowed = weekend and broker_manager.connected and any(
+        pair.endswith("-OTC") for pair in cfg.pairs
+    )
+    if cfg.schedule_enabled and not schedule_ok(cfg, allow_weekend_otc=weekend_otc_allowed, now=brt_now):
         return
-    window_start = now - timedelta(minutes=cfg.expiry_minutes)
-    for pair in cfg.pairs:
+    if cfg.auto_trade:
+        pending_signals = await dbx.db.signals.find(
+            {"status": "pending", "expires_at": {"$gte": now}}
+        ).to_list(100)
+        active_pairs = set(pairs_for_session(cfg.pairs, weekend))
+        pending_signals = [signal for signal in pending_signals if signal.get("pair") in active_pairs]
+        candidate = best_signal(pending_signals)
+        if candidate:
+            await execute_auto_signal(cfg, candidate)
+            return
+
+    candidates = []
+    for pair in pairs_for_session(cfg.pairs, weekend):
         is_otc = pair.endswith("-OTC")
         pred_df = None
-        if is_otc:
-            # pares OTC usam o feed de candles da própria corretora
-            if not broker_manager.connected:
-                continue
+        if broker_manager.connected:
             try:
-                pred_df = await broker_manager.candles(pair)
-            except (BrokerError, Exception) as exc:
-                logger.warning("candles OTC %s: %s", pair, exc)
+                pred_df = await broker_manager.candles(
+                    pair, count=500, size=candle_size_seconds(cfg.timeframe)
+                )
+            except Exception as exc:
+                logger.warning("candles IQ Option %s: %s", pair, exc)
+                if is_otc:
+                    continue
+        elif is_otc:
+            continue
+
+        if pred_df is None:
+            try:
+                pred_df = await market.get_candles(pair, cfg.timeframe)
+            except Exception as exc:
+                logger.warning("candles %s: %s", pair, exc)
                 continue
-        recent = await dbx.db.signals.count_documents(
+
+        pred = market.red_candle_put_signal(pred_df) if cfg.sell_on_red_candle else None
+        if pred is None:
+            pred = market.pano_seta_signal(pred_df)
+        if pred:
+            snap = market.latest_snapshot(pred_df, cfg.timeframe)
+            if not snap or not snap["fresh"]:
+                pred = None
+        if pred is None:
+            pred = await neural.predict(
+                pair,
+                cfg.timeframe,
+                df=pred_df,
+                min_conf=cfg.min_confidence,
+                aggressive=cfg.aggressive_mode,
+            )
+        if not pred:
+            continue
+        if await dbx.db.signals.count_documents(
             {
                 "pair": pair,
-                "created_at": {"$gte": window_start},
-                "status": {"$in": ["pending", "executed"]},
+                "candle_at": pred["candle_at"],
+                "status": {"$in": ["pending", "executed", "no_trade"]},
             }
-        )
-        if recent:
-            continue
-        pred = await neural.predict(pair, cfg.timeframe, df=pred_df, min_conf=cfg.min_confidence)
-        if not pred:
+        ):
             continue
 
         signal = Signal(
@@ -253,29 +384,20 @@ async def tick():
             direction=pred["direction"],
             confidence=round(pred["confidence"], 4),
             price=pred["price"],
+            candle_at=pred["candle_at"],
             indicators=pred["indicators"],
             expires_at=now + timedelta(minutes=cfg.expiry_minutes),
         )
-        await dbx.db.signals.insert_one(signal.to_mongo())
-        logger.info("sinal %s %s conf=%.1f%%", pair, pred["direction"], pred["confidence"] * 100)
+        candidates.append(signal.to_mongo())
 
-        if not cfg.auto_trade:
-            continue
-        amount = next_amount(cfg, pair)
-        ok, _reason = await risk_ok(cfg, amount)
-        if not ok:
-            await dbx.db.signals.update_one(
-                {"signal_id": signal.signal_id}, {"$set": {"status": "no_trade"}}
-            )
-            continue
-        try:
-            trade = await open_trade(cfg, pair, pred["direction"], signal_id=signal.signal_id, amount=amount)
-            await dbx.db.signals.update_one(
-                {"signal_id": signal.signal_id},
-                {"$set": {"status": "executed", "trade_id": trade.trade_id}},
-            )
-        except (BrokerError, RuntimeError) as exc:
-            logger.warning("auto-execução falhou: %s", exc)
+    best = best_signal(candidates)
+    if best:
+        await dbx.db.signals.insert_one(best)
+        logger.info(
+            "melhor sinal do ciclo %s %s conf=%.1f%% entre %d candidatas",
+            best["pair"], best["direction"], best["confidence"] * 100, len(candidates),
+        )
+        await execute_auto_signal(cfg, best)
 
 
 async def train_all(pairs: list[str], timeframe: str):
@@ -286,15 +408,19 @@ async def train_all(pairs: list[str], timeframe: str):
         horizon = horizon_for(await get_config())
         for i, pair in enumerate(pairs):
             df = None
-            if pair.endswith("-OTC"):
-                if not broker_manager.connected:
-                    _training["progress"] = f"{pair}: requer corretora conectada"
-                    continue
+            is_otc = pair.endswith("-OTC")
+            if broker_manager.connected:
                 try:
-                    df = await broker_manager.candles(pair, count=1000)
-                except BrokerError as exc:
-                    logger.warning("treino %s falhou: %s", pair, exc)
-                    continue
+                    df = await broker_manager.candles(
+                        pair, count=1000, size=candle_size_seconds(timeframe)
+                    )
+                except Exception as exc:
+                    logger.warning("feed IQ Option no treino de %s falhou: %s", pair, exc)
+                    if is_otc:
+                        continue
+            elif is_otc:
+                _training["progress"] = f"{pair}: requer corretora conectada"
+                continue
             _training["progress"] = f"treinando {pair} ({i + 1}/{len(pairs)})"
             try:
                 res = await neural.train_pair(pair, timeframe, df=df, horizon=horizon)
@@ -331,12 +457,40 @@ def start_training(pairs: list[str], timeframe: str) -> bool:
 
 async def maybe_autotrain():
     cfg = await get_config()
-    keys = [f"{p}_{cfg.timeframe}" for p in cfg.pairs if not p.endswith("-OTC")]
-    current = await dbx.db.neural_models.count_documents(
-        {"key": {"$in": keys}, "version": neural.MODEL_VERSION, "horizon": horizon_for(cfg)}
-    )
-    if current < len(keys):
-        start_training(cfg.pairs, cfg.timeframe)
+    pairs = [p for p in cfg.pairs if not p.endswith("-OTC") or broker_manager.connected]
+    if not pairs:
+        return
+    keys = [f"{pair}_{cfg.timeframe}" for pair in pairs]
+    models = await dbx.db.neural_models.find({"key": {"$in": keys}}).to_list(len(keys))
+    by_key = {model.get("key"): model for model in models}
+    now = utcnow()
+    expected_horizon = horizon_for(cfg)
+
+    needs_training = []
+    for pair, key in zip(pairs, keys):
+        model = by_key.get(key)
+        trained_at = model.get("trained_at") if model else None
+        if isinstance(trained_at, str):
+            try:
+                trained_at = datetime.fromisoformat(trained_at.replace("Z", "+00:00"))
+            except ValueError:
+                trained_at = None
+        if trained_at and trained_at.tzinfo is None:
+            trained_at = trained_at.replace(tzinfo=timezone.utc)
+        model_path = neural.MODELS_DIR / f"{key}_v{neural.MODEL_VERSION}.joblib"
+        if (
+            model is None
+            or model.get("version") != neural.MODEL_VERSION
+            or model.get("horizon") != expected_horizon
+            or trained_at is None
+            or now - trained_at >= AUTO_TRAIN_MAX_AGE
+            or not model_path.exists()
+        ):
+            needs_training.append(pair)
+
+    if needs_training:
+        logger.info("auto-treino necessário para %s", ", ".join(needs_training))
+        start_training(pairs, cfg.timeframe)
 
 
 async def engine_loop():
@@ -351,11 +505,19 @@ async def engine_loop():
         await maybe_autotrain()
     except Exception:
         logger.exception("auto-treino inicial falhou")
+    loop = asyncio.get_running_loop()
+    last_autotrain_check = loop.time()
     while True:
         try:
             await tick()
         except Exception:
             logger.exception("ciclo do motor falhou")
+        if loop.time() - last_autotrain_check >= AUTO_TRAIN_CHECK_SECONDS:
+            last_autotrain_check = loop.time()
+            try:
+                await maybe_autotrain()
+            except Exception:
+                logger.exception("verificação periódica de auto-treino falhou")
         await asyncio.sleep(TICK_SECONDS)
 
 

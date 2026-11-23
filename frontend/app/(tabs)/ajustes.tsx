@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 import dayjs from "dayjs";
@@ -16,8 +16,9 @@ import { maskEmail, money } from "@/src/utils/format";
 
 const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
 const OTC_LIST = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"].map((p) => `${p}-OTC`);
-const EXPIRY_OPTIONS = [5, 15];
+const EXPIRY_OPTIONS = [1, 3, 5, 15];
 const CONFIDENCE_OPTIONS = [0.55, 0.6, 0.65, 0.7];
+const TIMEFRAME_OPTIONS = ["1m", "5m", "15m"] as const;
 
 function num(s: string): number {
   return parseFloat(s.replace(",", "."));
@@ -42,24 +43,27 @@ export default function AjustesScreen() {
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [bankroll, setBankroll] = useState("");
-  const [stake, setStake] = useState("");
-  const [maxLoss, setMaxLoss] = useState("");
-  const [profitTarget, setProfitTarget] = useState("");
-  const [scheduleDraft, setScheduleDraft] = useState<{ start: string; end: string }[]>([]);
-
-  useEffect(() => {
-    if (!cfg) return;
-    setBankroll(String(cfg.bankroll));
-    setStake(String(cfg.stake));
-    setMaxLoss(String(cfg.max_daily_loss));
-    setProfitTarget(String(cfg.daily_profit_target ?? 0));
-    setScheduleDraft(cfg.schedule.map((w) => ({ ...w })));
-  }, [cfg]);
+  const [bankrollDraft, setBankroll] = useState<string | null>(null);
+  const [stakeDraft, setStake] = useState<string | null>(null);
+  const [maxLossDraft, setMaxLoss] = useState<string | null>(null);
+  const [profitTargetDraft, setProfitTarget] = useState<string | null>(null);
+  const [scheduleDraftState, setScheduleDraft] = useState<{ start: string; end: string }[] | null>(null);
+  const bankroll = bankrollDraft ?? (cfg ? String(cfg.bankroll) : "");
+  const stake = stakeDraft ?? (cfg ? String(cfg.stake) : "");
+  const maxLoss = maxLossDraft ?? (cfg ? String(cfg.max_daily_loss) : "");
+  const profitTarget = profitTargetDraft ?? (cfg ? String(cfg.daily_profit_target ?? 0) : "");
+  const scheduleDraft = scheduleDraftState ?? cfg?.schedule.map((w) => ({ ...w })) ?? [];
 
   const updateConfig = useMutation({
     mutationFn: (patch: Partial<AppConfig>) => apiPut<AppConfig>("/config", patch),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["config"] }),
+    onSuccess: (updatedConfig) => {
+      setBankroll(String(updatedConfig.bankroll));
+      setStake(String(updatedConfig.stake));
+      setMaxLoss(String(updatedConfig.max_daily_loss));
+      setProfitTarget(String(updatedConfig.daily_profit_target ?? 0));
+      setScheduleDraft(updatedConfig.schedule.map((w) => ({ ...w })));
+      return qc.invalidateQueries({ queryKey: ["config"] });
+    },
     onError: (e: Error) => toast.show(e.message, "error"),
   });
 
@@ -107,7 +111,7 @@ export default function AjustesScreen() {
     const valid = /^([01]\d|2[0-3]):[0-5]\d$/;
     for (const w of scheduleDraft) {
       if (!valid.test(w.start) || !valid.test(w.end) || w.start >= w.end) {
-        toast.show("Horários devem estar no formato 09:00, com início antes do fim", "error");
+        toast.show("Horários devem estar no formato 07:00, com início antes do fim", "error");
         return;
       }
     }
@@ -156,7 +160,7 @@ export default function AjustesScreen() {
                   ? broker?.mode === "REAL"
                     ? "Conta REAL ativa — entradas com dinheiro real"
                     : "Conta DEMO ativa — entradas em dinheiro de prática"
-                  : (broker?.last_error ?? "Operando no modo simulado com preço real do mercado")}
+                  : (broker?.last_error ?? "Corretora desconectada — novas ordens pausadas")}
               </Text>
             </View>
             <View style={[styles.statusDot, { backgroundColor: connected ? colors.success : colors.muted }]} />
@@ -219,8 +223,10 @@ export default function AjustesScreen() {
                 onPress={() => connectMut.mutate()}
               />
               <Text style={styles.hint}>
-                Sem conexão, os sinais rodam no modo simulado com o preço real do mercado. Suas credenciais ficam
-                somente em memória no servidor.
+                {broker?.email
+                  ? "Corretora configurada, mas desconectada. Entradas reais pausadas até reconectar."
+                  : "Conecte à IQ Option para enviar ordens; o Agon não cria operações simuladas."} Suas
+                credenciais ficam somente em memória no servidor.
               </Text>
             </View>
           ) : (
@@ -240,7 +246,7 @@ export default function AjustesScreen() {
         <Card>
           <View style={{ flexDirection: "row", gap: spacing.sm }}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.sub}>BANCA (US$)</Text>
+              <Text style={styles.sub}>BANCA (R$)</Text>
               <TextInput
                 testID="bankroll-input"
                 style={[styles.input, { marginTop: 4 }]}
@@ -252,14 +258,14 @@ export default function AjustesScreen() {
               />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.sub}>VALOR DA ENTRADA (US$)</Text>
+              <Text style={styles.sub}>VALOR DA ENTRADA (R$)</Text>
               <TextInput
                 testID="stake-input"
                 style={[styles.input, { marginTop: 4 }]}
                 keyboardType="numeric"
                 value={stake}
                 onChangeText={setStake}
-                placeholder="5"
+                placeholder="10"
                 placeholderTextColor={colors.muted}
               />
             </View>
@@ -273,45 +279,21 @@ export default function AjustesScreen() {
         {/* Gestão de risco */}
         <SectionTitle title="Gestão de risco" />
         <Card>
-          <View style={{ flexDirection: "row", gap: spacing.sm }}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.sub}>PERDA MÁXIMA DIÁRIA (US$)</Text>
-              <TextInput
-                testID="max-loss-input"
-                style={[styles.input, { marginTop: 4 }]}
-                keyboardType="numeric"
-                value={maxLoss}
-                onChangeText={setMaxLoss}
-                placeholder="40"
-                placeholderTextColor={colors.muted}
-              />
-            </View>
-            <View style={styles.stepper}>
-              <Text style={styles.sub}>MÁX. ENTRADAS</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: 4 }}>
-                <Pressable
-                  testID="max-trades-minus"
-                  onPress={() => updateConfig.mutate({ max_open_trades: Math.max(1, (cfg?.max_open_trades ?? 3) - 1) })}
-                  style={[styles.stepBtn, { borderColor: colors.border }]}
-                >
-                  <Text style={styles.stepText}>−</Text>
-                </Pressable>
-                <Text style={styles.stepValue} testID="max-trades-value">
-                  {cfg?.max_open_trades ?? 3}
-                </Text>
-                <Pressable
-                  testID="max-trades-plus"
-                  onPress={() => updateConfig.mutate({ max_open_trades: Math.min(10, (cfg?.max_open_trades ?? 3) + 1) })}
-                  style={[styles.stepBtn, { borderColor: colors.border }]}
-                >
-                  <Text style={styles.stepText}>+</Text>
-                </Pressable>
-              </View>
-            </View>
+          <View>
+            <Text style={styles.sub}>PERDA MÁXIMA DIÁRIA (R$)</Text>
+            <TextInput
+              testID="max-loss-input"
+              style={[styles.input, { marginTop: 4 }]}
+              keyboardType="numeric"
+              value={maxLoss}
+              onChangeText={setMaxLoss}
+              placeholder="40"
+              placeholderTextColor={colors.muted}
+            />
           </View>
 
           <View style={{ marginTop: spacing.md }}>
-            <Text style={styles.sub}>META DE LUCRO DIÁRIO (US$ · 0 = SEM META)</Text>
+            <Text style={styles.sub}>META DE LUCRO DIÁRIO (R$ · 0 = SEM META)</Text>
             <TextInput
               testID="profit-target-input"
               style={[styles.input, { marginTop: 4 }]}
@@ -351,6 +333,44 @@ export default function AjustesScreen() {
             </View>
           </View>
 
+          <View style={{ flexDirection: "row", alignItems: "center", marginTop: spacing.sm }}>
+            <View style={{ flex: 1, paddingRight: spacing.md }}>
+              <Text style={styles.cardTitle}>Vela vermelha = venda</Text>
+              <Text style={styles.hint}>
+                Abre PUT em cada vela fechada vermelha de todos os pares selecionados. Não usa a vela ainda em formação.
+              </Text>
+            </View>
+            <Pressable
+              testID="red-candle-switch-hit"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: !!cfg?.sell_on_red_candle }}
+              onPress={() => updateConfig.mutate({ sell_on_red_candle: !cfg?.sell_on_red_candle })}
+              style={styles.switchHit}
+            >
+              <Switch
+                testID="red-candle-switch"
+                value={!!cfg?.sell_on_red_candle}
+                onValueChange={(v) => updateConfig.mutate({ sell_on_red_candle: v })}
+                trackColor={{ false: colors.surfaceTertiary, true: colors.warning }}
+                thumbColor="#FFFFFF"
+                ios_backgroundColor={colors.surfaceTertiary}
+              />
+            </Pressable>
+          </View>
+
+          <Text style={styles.sub}>VELA ANALISADA PELA IA</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
+            {TIMEFRAME_OPTIONS.map((timeframe) => (
+              <Chip
+                key={timeframe}
+                testID={`timeframe-chip-${timeframe}`}
+                label={timeframe}
+                active={cfg?.timeframe === timeframe}
+                onPress={() => updateConfig.mutate({ timeframe })}
+              />
+            ))}
+          </ScrollView>
+
           <Text style={styles.sub}>EXPIRAÇÃO DA ENTRADA</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
             {EXPIRY_OPTIONS.map((m) => (
@@ -376,6 +396,27 @@ export default function AjustesScreen() {
               />
             ))}
           </ScrollView>
+
+          <Text style={styles.sub}>MODO DE ENTRADA</Text>
+          <View style={styles.segment}>
+            <Pressable
+              testID="entry-mode-balanced"
+              onPress={() => updateConfig.mutate({ aggressive_mode: false })}
+              style={[styles.segmentBtn, { backgroundColor: !cfg?.aggressive_mode ? colors.brandPrimary : colors.surfaceTertiary }]}
+            >
+              <Text style={[styles.segmentText, { color: !cfg?.aggressive_mode ? colors.onBrandPrimary : colors.onSurfaceTertiary }]}>EQUILIBRADO</Text>
+            </Pressable>
+            <Pressable
+              testID="entry-mode-aggressive"
+              onPress={() => updateConfig.mutate({ aggressive_mode: true })}
+              style={[styles.segmentBtn, { backgroundColor: cfg?.aggressive_mode ? colors.warning : colors.surfaceTertiary }]}
+            >
+              <Text style={[styles.segmentText, { color: cfg?.aggressive_mode ? colors.onWarning : colors.onSurfaceTertiary }]}>AGRESSIVO</Text>
+            </Pressable>
+          </View>
+          <Text style={{ color: colors.muted, fontSize: 11, lineHeight: 16, marginTop: spacing.sm }}>
+            Agressivo aceita sinais com 2 de 4 confluências e pode gerar mais operações, sem garantir mais wins. Limites de perda, saldo e confiança do modelo continuam ativos.
+          </Text>
         </Card>
 
         {/* Pares operados */}
@@ -440,10 +481,10 @@ export default function AjustesScreen() {
                     style={[styles.input, styles.timeInput]}
                     keyboardType="numbers-and-punctuation"
                     value={w.start}
-                    placeholder="09:00"
+                    placeholder="07:00"
                     placeholderTextColor={colors.muted}
                     onChangeText={(t) =>
-                      setScheduleDraft((d) => d.map((x, j) => (j === i ? { ...x, start: t } : x)))
+                      setScheduleDraft((d) => (d ?? cfg?.schedule ?? []).map((x, j) => (j === i ? { ...x, start: t } : x)))
                     }
                   />
                   <Text style={{ color: colors.muted, fontWeight: "700" }}>→</Text>
@@ -455,7 +496,7 @@ export default function AjustesScreen() {
                     placeholder="11:00"
                     placeholderTextColor={colors.muted}
                     onChangeText={(t) =>
-                      setScheduleDraft((d) => d.map((x, j) => (j === i ? { ...x, end: t } : x)))
+                      setScheduleDraft((d) => (d ?? cfg?.schedule ?? []).map((x, j) => (j === i ? { ...x, end: t } : x)))
                     }
                   />
                 </View>

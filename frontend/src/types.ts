@@ -6,9 +6,9 @@ export interface AppConfig {
   stake: number;
   payout: number;
   max_daily_loss: number;
-  max_open_trades: number;
   expiry_minutes: number;
   min_confidence: number;
+  aggressive_mode: boolean;
   pairs: string[];
   timeframe: string;
   account_mode: "PRACTICE" | "REAL";
@@ -16,6 +16,7 @@ export interface AppConfig {
   schedule_enabled: boolean;
   daily_profit_target: number;
   soros_enabled: boolean;
+  sell_on_red_candle: boolean;
   schedule: { start: string; end: string }[];
   updated_at: string;
 }
@@ -26,9 +27,13 @@ export interface Signal {
   direction: Direction;
   confidence: number;
   price: number;
+  candle_at: string | null;
   indicators: Record<string, number | string>;
   status: "pending" | "executed" | "expired" | "no_trade";
   trade_id: string | null;
+  broker?: "simulated" | "iqoption" | null;
+  mode?: string | null;
+  order_id?: string | null;
   created_at: string;
   expires_at: string;
 }
@@ -87,6 +92,14 @@ export interface Quote {
   price: number | null;
   change_pct: number | null;
   fresh: boolean;
+}
+
+export interface Candle {
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
 }
 
 export interface Stats {

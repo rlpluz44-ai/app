@@ -50,9 +50,11 @@ FEATURES = [
 
 _cache: dict[str, tuple[float, pd.DataFrame]] = {}
 CACHE_TTL = 45.0
+_live_cache: dict[str, tuple[float, pd.DataFrame]] = {}
+LIVE_CACHE_TTL = 5.0
 
 
-def _download(pair: str, interval: str, period: str) -> pd.DataFrame:
+def _download(pair: str, interval: str, period: str, include_forming: bool = False) -> pd.DataFrame:
     df = yf.download(
         PAIRS[pair], period=period, interval=interval,
         auto_adjust=False, progress=False, threads=False,
@@ -62,8 +64,7 @@ def _download(pair: str, interval: str, period: str) -> pd.DataFrame:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df[["Open", "High", "Low", "Close"]].dropna()
-    # never use the still-forming final candle
-    return df.iloc[:-1]
+    return df if include_forming else df.iloc[:-1]
 
 
 async def get_candles(pair: str, timeframe: str) -> pd.DataFrame:
@@ -80,6 +81,22 @@ async def get_candles(pair: str, timeframe: str) -> pd.DataFrame:
             return cached[1]
         raise
     _cache[key] = (time.monotonic(), df)
+    return df
+
+
+async def get_live_candles(pair: str, timeframe: str) -> pd.DataFrame:
+    key = f"{pair}:{timeframe}"
+    cached = _live_cache.get(key)
+    if cached and time.monotonic() - cached[0] < LIVE_CACHE_TTL:
+        return cached[1]
+    interval, period = TIMEFRAMES.get(timeframe, TIMEFRAMES["5m"])
+    try:
+        df = await asyncio.to_thread(_download, pair, interval, period, True)
+    except Exception:
+        if cached:
+            return cached[1]
+        raise
+    _live_cache[key] = (time.monotonic(), df)
     return df
 
 
@@ -140,6 +157,98 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def red_candle_put_signal(df: pd.DataFrame, min_body_ratio: float = 0.15) -> dict | None:
+    """Gera PUT apenas na vela fechada anterior, exigindo corpo vermelho suficiente."""
+    if df is None or len(df) < 2:
+        return None
+    open_price = float(df["Open"].iloc[-1])
+    close = float(df["Close"].iloc[-1])
+    high = float(df["High"].iloc[-1])
+    low = float(df["Low"].iloc[-1])
+    candle_range = high - low
+    if candle_range <= 0 or close >= open_price:
+        return None
+    body_ratio = abs(close - open_price) / candle_range
+    if body_ratio < min_body_ratio:
+        return None
+    return {
+        "direction": "PUT",
+        "confidence": 1.0,
+        "price": close,
+        "candle_at": df.index[-1].to_pydatetime(),
+        "indicators": {
+            "origem": "VELA VERMELHA",
+            "corpo_vermelho": round(body_ratio, 3),
+            "abertura": open_price,
+            "fechamento": close,
+        },
+    }
+
+
+def pano_seta_signal(df: pd.DataFrame) -> dict | None:
+    """Reproduz as condições das setas roxas do SCRIPT PANO+SETA ROXA."""
+    if df is None or len(df) < 201:
+        return None
+
+    close, high, low, open_price = df["Close"], df["High"], df["Low"], df["Open"]
+    hlc3 = (high + low + close) / 3
+    ema21 = close.ewm(span=21, adjust=False).mean()
+    ema200 = close.ewm(span=200, adjust=False).mean()
+    ema7_hlc3 = hlc3.ewm(span=7, adjust=False).mean()
+    ema17_hlc3 = hlc3.ewm(span=17, adjust=False).mean()
+
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    relative_strength = gain / loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + relative_strength)
+    rsi = rsi.mask((loss == 0) & (gain > 0), 100)
+    rsi = rsi.mask((gain == 0) & (loss > 0), 0)
+
+    last = -1
+    previous = -2
+    candle_range = high.iloc[last] - low.iloc[last]
+    body = close.iloc[last] - open_price.iloc[last]
+    if not np.isfinite(candle_range) or candle_range <= 0:
+        return None
+
+    buy = (
+        close.iloc[last] > ema200.iloc[last]
+        and ema21.iloc[last] > ema200.iloc[last]
+        and body > candle_range * 0.5
+        and ema7_hlc3.iloc[last] > ema17_hlc3.iloc[last]
+        and ema7_hlc3.iloc[previous] <= ema17_hlc3.iloc[previous]
+        and rsi.iloc[last] > 55
+        and close.iloc[last] > ema21.iloc[last]
+        and close.iloc[last] > open_price.iloc[last]
+    )
+    sell = (
+        close.iloc[last] < ema200.iloc[last]
+        and ema21.iloc[last] < ema200.iloc[last]
+        and -body > candle_range * 0.5
+        and ema7_hlc3.iloc[last] < ema17_hlc3.iloc[last]
+        and ema7_hlc3.iloc[previous] >= ema17_hlc3.iloc[previous]
+        and rsi.iloc[last] < 45
+        and close.iloc[last] < ema21.iloc[last]
+        and close.iloc[last] < open_price.iloc[last]
+    )
+
+    if buy == sell:
+        return None
+    return {
+        "direction": "CALL" if buy else "PUT",
+        "confidence": 1.0,
+        "price": float(close.iloc[last]),
+        "candle_at": df.index[last].to_pydatetime(),
+        "indicators": {
+            "origem": "SCRIPT PANO+SETA ROXA",
+            "rsi": round(float(rsi.iloc[last]), 1),
+            "ema21": float(ema21.iloc[last]),
+            "ema200": float(ema200.iloc[last]),
+        },
+    }
+
+
 def latest_snapshot(df: pd.DataFrame, timeframe: str = "5m") -> dict:
     """Indicator snapshot of the newest completed candle."""
     ind = add_indicators(df)
@@ -154,6 +263,7 @@ def latest_snapshot(df: pd.DataFrame, timeframe: str = "5m") -> dict:
 
     return {
         "price": float(last["Close"]),
+        "candle_at": df.index[-1].to_pydatetime(),
         "features": feats,
         "fresh": age_min <= limit,
         "age_min": round(age_min, 1),
@@ -162,6 +272,10 @@ def latest_snapshot(df: pd.DataFrame, timeframe: str = "5m") -> dict:
             "macd_hist": float(f"{feats['macd_hist']:.6f}"),
             "stoch_k": round(feats["stoch_k"], 1),
             "ema_trend": "alta" if feats["ema9_diff"] > 0 else "baixa",
+            "corpo_vela": (
+                f"{'alta' if feats['body_ratio'] > 0 else 'baixa' if feats['body_ratio'] < 0 else 'neutra'} "
+                f"{abs(feats['body_ratio']) * 100:.0f}%"
+            ),
             "adx": round(feats["adx"], 1),
             "atr_pct": round(feats["atr_norm"] * 100, 3),
         },

@@ -41,28 +41,29 @@ class BaseDocument(BaseModel):
         return cls(**doc)
 
 
-DEFAULT_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]
+DEFAULT_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"]
 
 
 class AppConfig(BaseDocument):
     auto_trade: bool = True
     bankroll: float = 200.0
-    stake: float = 5.0
+    stake: float = 10.0
     payout: float = 0.85
     max_daily_loss: float = 40.0
-    max_open_trades: int = 3
-    expiry_minutes: int = 5
+    expiry_minutes: int = 1
     min_confidence: float = 0.62
+    aggressive_mode: bool = False
     pairs: list[str] = Field(default_factory=lambda: list(DEFAULT_PAIRS))
-    timeframe: str = "5m"
+    timeframe: str = "1m"
     account_mode: str = "PRACTICE"  # PRACTICE | REAL
     broker_email: Optional[str] = None
     schedule_enabled: bool = True
     daily_profit_target: float = 0.0  # 0 = desativado
     soros_enabled: bool = False
+    sell_on_red_candle: bool = False
     schedule: list[dict[str, str]] = Field(
         default_factory=lambda: [
-            {"start": "09:00", "end": "11:00"},
+            {"start": "07:00", "end": "11:00"},
             {"start": "14:00", "end": "18:00"},
             {"start": "20:00", "end": "22:00"},
         ]
@@ -76,9 +77,13 @@ class Signal(BaseDocument):
     direction: str  # CALL | PUT
     confidence: float
     price: float
+    candle_at: Optional[datetime] = None
     indicators: dict[str, Any] = Field(default_factory=dict)
     status: str = "pending"  # pending | executed | no_trade | expired
     trade_id: Optional[str] = None
+    broker: Optional[str] = None
+    mode: Optional[str] = None
+    order_id: Optional[str] = None
     created_at: datetime = Field(default_factory=utcnow)
     expires_at: datetime = Field(default_factory=utcnow)
 

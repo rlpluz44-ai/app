@@ -7,34 +7,51 @@ import numpy as np
 import market
 
 MODELS_DIR = Path(__file__).parent / "models"
-MODEL_VERSION = 3
+MODEL_VERSION = 5
 MIN_ADX = 18.0  # só opera com tendência minimamente definida
+MIN_TEST_SAMPLES = 30
+MIN_SELECTIVE_SAMPLES = 50
 # ponto de equilíbrio com payout de 85% é ~54%; exigimos margem acima disso
-ASSERTIVE_FLOOR = 0.56
-MIN_SELECTIVE_SAMPLES = 30  # mínimo de entradas na calibração
-MIN_TEST_SAMPLES = 20  # mínimo de entradas no teste final para o acerto valer
 _pipeline_cache: dict[str, dict] = {}
+_prediction_cache: dict[tuple[str, str, float, bool], tuple[object, dict | None]] = {}
 
 
 def build_dataset(df, horizon: int = 1):
     ind = market.add_indicators(df)
-    X = ind[market.FEATURES]
+    X = ind[market.FEATURES].replace([np.inf, -np.inf], np.nan)
     future = df["Close"].shift(-horizon)
     y = (future > df["Close"]).astype(int)
-    valid = future.notna() & X.notna().all(axis=1) & (future != df["Close"])
+    valid = (
+        future.notna()
+        & X.notna().all(axis=1)
+        & np.isfinite(X.to_numpy()).all(axis=1)
+        & (future != df["Close"])
+    )
     return X[valid], y[valid]
 
 
 def _filter_mask(X, p_up):
     """Mesmo filtro técnico usado ao vivo, vetorizado (para medir o acerto real)."""
     call = p_up >= 0.5
-    votes_call = (X["ema9_diff"] > 0).astype(int) + (X["macd_hist"] > 0).astype(int) + (X["rsi"] > 50).astype(int)
-    votes_put = (X["ema9_diff"] < 0).astype(int) + (X["macd_hist"] < 0).astype(int) + (X["rsi"] < 50).astype(int)
+    votes_call = (
+        (X["ema9_diff"] > 0).astype(int)
+        + (X["macd_hist"] > 0).astype(int)
+        + (X["rsi"] > 50).astype(int)
+        + (X["body_ratio"] > 0).astype(int)
+    )
+    votes_put = (
+        (X["ema9_diff"] < 0).astype(int)
+        + (X["macd_hist"] < 0).astype(int)
+        + (X["rsi"] < 50).astype(int)
+        + (X["body_ratio"] < 0).astype(int)
+    )
     votes = np.where(call, votes_call, votes_put)
+    macd_aligned = np.where(call, X["macd_hist"] > 0, X["macd_hist"] < 0)
+    body_aligned = np.where(call, X["body_ratio"] > 0, X["body_ratio"] < 0)
     blocked_call = (X["rsi"] >= 75) | (X["stoch_k"] >= 85)
     blocked_put = (X["rsi"] <= 25) | (X["stoch_k"] <= 15)
     blocked = np.where(call, blocked_call, blocked_put)
-    return (votes >= 2) & (~blocked) & (X["adx"].values >= MIN_ADX)
+    return (votes >= 3) & macd_aligned & body_aligned & (~blocked) & (X["adx"].values >= MIN_ADX)
 
 
 def _build_ensemble():
@@ -124,7 +141,15 @@ async def train_pair(pair: str, timeframe: str, df=None, horizon: int = 1) -> di
     if len(X) < 300:
         raise RuntimeError(f"dados insuficientes para treinar {pair} ({len(X)} amostras)")
     res = await asyncio.to_thread(_train_sync, pair, timeframe, X, y, horizon)
-    _pipeline_cache.pop(f"{pair}_{timeframe}", None)
+    key = f"{pair}_{timeframe}"
+    _pipeline_cache.pop(key, None)
+    stale_keys = [
+        cache_key
+        for cache_key in _prediction_cache
+        if cache_key[0] == pair and cache_key[1] == timeframe
+    ]
+    for cache_key in stale_keys:
+        _prediction_cache.pop(cache_key, None)
     return {**res, "samples": int(len(X))}
 
 
@@ -134,21 +159,113 @@ def _load(pair: str, timeframe: str):
         path = MODELS_DIR / f"{key}_v{MODEL_VERSION}.joblib"
         if not path.exists():
             return None
-        _pipeline_cache[key] = joblib.load(path)
+        try:
+            bundle = joblib.load(path)
+            if (
+                not isinstance(bundle, dict)
+                or bundle.get("version") != MODEL_VERSION
+                or bundle.get("model") is None
+                or "threshold" not in bundle
+                or "selective_accuracy" not in bundle
+            ):
+                return None
+            _pipeline_cache[key] = bundle
+        except Exception:
+            _pipeline_cache.pop(key, None)
+            return None
     return _pipeline_cache[key]
 
 
 def _confluence(direction: str, feats: dict) -> tuple[int, bool]:
-    """Confluência técnica: quantos dos 3 filtros (EMA, MACD, RSI) concordam
-    com a direção prevista; bloqueia sobrecompra/sobrevenda e mercado sem tendência (ADX)."""
+    """Confluência de EMA, MACD, RSI e corpo da vela, com bloqueio por extremos e ADX."""
     if direction == "CALL":
-        votes = int(feats["ema9_diff"] > 0) + int(feats["macd_hist"] > 0) + int(feats["rsi"] > 50)
+        votes = (
+            int(feats["ema9_diff"] > 0)
+            + int(feats["macd_hist"] > 0)
+            + int(feats["rsi"] > 50)
+            + int(feats["body_ratio"] > 0)
+        )
         blocked = feats["rsi"] >= 75 or feats["stoch_k"] >= 85
+        macd_aligned = feats["macd_hist"] > 0
+        body_aligned = feats["body_ratio"] > 0
     else:
-        votes = int(feats["ema9_diff"] < 0) + int(feats["macd_hist"] < 0) + int(feats["rsi"] < 50)
+        votes = (
+            int(feats["ema9_diff"] < 0)
+            + int(feats["macd_hist"] < 0)
+            + int(feats["rsi"] < 50)
+            + int(feats["body_ratio"] < 0)
+        )
         blocked = feats["rsi"] <= 25 or feats["stoch_k"] <= 15
+        macd_aligned = feats["macd_hist"] < 0
+        body_aligned = feats["body_ratio"] < 0
     blocked = blocked or feats["adx"] < MIN_ADX
-    return votes, blocked
+    return votes, blocked or not macd_aligned or not body_aligned
+
+
+def required_confluence_votes(aggressive: bool = False) -> int:
+    return 2 if aggressive else 3
+
+
+def ensemble_agreement(model, row: np.ndarray) -> tuple[float, float]:
+    """Retorna acordo direcional e desvio das probabilidades dos modelos internos."""
+    estimators = getattr(model, "estimators", None)
+    if not estimators:
+        return 1.0, 0.0
+    try:
+        probabilities = []
+        directions = []
+        for estimator in estimators:
+            probability = float(estimator.predict_proba(row)[0][1])
+            probabilities.append(probability)
+            directions.append(probability >= 0.5)
+        agreement = float(sum(directions) / len(directions))
+        directional_agreement = max(agreement, 1.0 - agreement)
+        dispersion = float(np.std(probabilities))
+        return directional_agreement, dispersion
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return 0.0, 1.0
+
+
+def market_regime(feats: dict) -> str:
+    """Classifica o contexto atual sem depender de um único indicador."""
+    adx = float(feats.get("adx", 0.0))
+    bb_pos = float(feats.get("bb_pos", 0.5))
+    atr_norm = float(feats.get("atr_norm", 0.0))
+    rsi_slope = float(feats.get("rsi_slope", 0.0))
+
+    if atr_norm >= 0.004 or (bb_pos < 0.05 or bb_pos > 0.95 and abs(rsi_slope) > 8):
+        return "VOLATIL"
+    if adx >= 25 and abs(float(feats.get("ema50_diff", 0.0))) >= 0.0008:
+        return "TENDENCIA"
+    if adx < 18 or (bb_pos >= 0.35 and bb_pos <= 0.65):
+        return "FAIXA"
+    return "TRANSICAO"
+
+
+def regime_min_confidence(feats: dict, base: float, aggressive: bool = False) -> tuple[str, float]:
+    regime = market_regime(feats)
+    adjustment = {
+        "TENDENCIA": 0.01,
+        "TRANSICAO": 0.04,
+        "FAIXA": 0.07,
+        "VOLATIL": 0.10,
+    }[regime]
+    if aggressive:
+        adjustment *= 0.50
+    return regime, float(min(0.92, base + adjustment))
+
+
+def neural_quality_score(direction: str, feats: dict, confidence: float, votes: int) -> float:
+    """Pontuação sintética do sinal: combina confiança da rede, confluência e força da tendência.
+    Sinais fracos, mesmo com probabilidade marginal, são rejeitados antes da execução real.
+    """
+    vote_ratio = votes / 4.0
+    adj_conf = confidence if direction == "CALL" else 1.0 - confidence
+    adx_score = min(max(feats.get("adx", 0.0) / 35.0, 0.0), 1.0)
+    body_score = min(abs(feats.get("body_ratio", 0.0)) * 2.5, 1.0)
+    volatility_score = min(max(feats.get("atr_norm", 0.0) * 150.0, 0.0), 1.0)
+    quality = (0.55 * adj_conf) + (0.25 * vote_ratio) + (0.10 * adx_score) + (0.05 * body_score) + (0.05 * volatility_score)
+    return float(np.clip(quality, 0.0, 1.0))
 
 
 def _higher_tf_trend(df):
@@ -173,37 +290,68 @@ def _higher_tf_trend(df):
         return None
 
 
-async def predict(pair: str, timeframe: str, df=None, min_conf: float = 0.6):
+async def predict(pair: str, timeframe: str, df=None, min_conf: float = 0.6, aggressive: bool = False):
     bundle = _load(pair, timeframe)
     if bundle is None:
         return None
     # modo assertivo: par sem acerto comprovado fora da amostra não opera
-    if bundle["selective_accuracy"] < ASSERTIVE_FLOOR:
+    if bundle["selective_accuracy"] < (0.56):
         return None
     if df is None:
         df = await market.get_candles(pair, timeframe)
     snap = market.latest_snapshot(df, timeframe)
     if not snap or not snap["fresh"]:
         return None
-    row = np.array([[snap["features"][f] for f in market.FEATURES]])
-    p_up = float(bundle["model"].predict_proba(row)[0][1])
+    candle_at = snap["candle_at"]
+    cache_key = (pair, timeframe, min_conf, aggressive)
+    cached = _prediction_cache.get(cache_key)
+    if cached is not None and cached[0] == candle_at:
+        return cached[1]
+
+    def cache_result(result):
+        _prediction_cache[cache_key] = (candle_at, result)
+        return result
+
+    try:
+        row = np.array([[snap["features"][f] for f in market.FEATURES]])
+        if not np.isfinite(row).all():
+            return cache_result(None)
+        p_up = float(bundle["model"].predict_proba(row)[0][1])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        _pipeline_cache.pop(f"{pair}_{timeframe}", None)
+        return cache_result(None)
     direction = "CALL" if p_up >= 0.5 else "PUT"
     confidence = max(p_up, 1 - p_up)
+    agreement, dispersion = ensemble_agreement(bundle["model"], row)
+    minimum_agreement = 0.67 if aggressive else 1.0
+    maximum_dispersion = 0.22 if aggressive else 0.14
+    if agreement < minimum_agreement or dispersion > maximum_dispersion:
+        return cache_result(None)
     if confidence < max(min_conf, bundle["threshold"]):
-        return None
+        return cache_result(None)
     votes, blocked = _confluence(direction, snap["features"])
-    if blocked or votes < 2:
-        return None  # modelos e indicadores não concordam — sinal de baixa qualidade
-    if timeframe == "5m":
+    if blocked or votes < required_confluence_votes(aggressive):
+        return cache_result(None)  # modelos e indicadores não concordam — sinal de baixa qualidade
+    signal_quality = neural_quality_score(direction, snap["features"], confidence, votes)
+    regime, regime_threshold = regime_min_confidence(
+        snap["features"], max(min_conf, bundle["threshold"]), aggressive
+    )
+    if confidence < regime_threshold or signal_quality < regime_threshold:
+        return cache_result(None)  # score sintético muito fraco para entrar ao vivo
+    if timeframe in {"1m", "5m"}:
         htf = _higher_tf_trend(df)
         if htf is not None and htf != direction:
-            return None  # contra a tendência de 15m
+            return cache_result(None)  # contra a tendência de 15m
         snap["indicators"]["tendencia_15m"] = "confirma" if htf else "n/d"
-    snap["indicators"]["confluencia"] = f"{votes}/3"
+    snap["indicators"]["confluencia"] = f"{votes}/4"
     snap["indicators"]["acerto_hist"] = round(bundle["selective_accuracy"] * 100, 1)
-    return {
+    snap["indicators"]["score_neural"] = round(signal_quality, 3)
+    snap["indicators"]["regime"] = regime
+    snap["indicators"]["limiar_regime"] = round(regime_threshold, 3)
+    return cache_result({
         "direction": direction,
         "confidence": confidence,
         "price": snap["price"],
         "indicators": snap["indicators"],
-    }
+        "candle_at": candle_at,
+    })

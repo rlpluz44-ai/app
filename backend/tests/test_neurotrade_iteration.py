@@ -24,7 +24,7 @@ def test_health_config_neural_broker(client):
     data = cfg.json()
     assert data["auto_trade"] is True
     assert data["bankroll"] == 200
-    assert data["stake"] == 5
+    assert data["stake"] == 10
     assert len(data["pairs"]) == 8
     neural = client.get(f"{BASE_URL}/api/neural/status", timeout=20)
     assert neural.status_code == 200

@@ -76,9 +76,10 @@ class ConfigUpdate(BaseModel):
     max_daily_loss: Optional[float] = Field(default=None, gt=0)
     daily_profit_target: Optional[float] = Field(default=None, ge=0)
     soros_enabled: Optional[bool] = None
-    max_open_trades: Optional[int] = Field(default=None, ge=1, le=10)
+    sell_on_red_candle: Optional[bool] = None
     expiry_minutes: Optional[int] = None
     min_confidence: Optional[float] = Field(default=None, ge=0.5, le=0.75)
+    aggressive_mode: Optional[bool] = None
     pairs: Optional[List[str]] = None
     timeframe: Optional[str] = None
     account_mode: Optional[str] = None
@@ -136,8 +137,8 @@ async def update_config_route(patch: ConfigUpdate):
         data["schedule"] = cleaned
     if "timeframe" in data and data["timeframe"] not in market.TIMEFRAMES:
         raise HTTPException(400, "Timeframe inválido")
-    if "expiry_minutes" in data and data["expiry_minutes"] not in (5, 15):
-        raise HTTPException(400, "Expiração deve ser 5 ou 15 minutos (alinhada às velas de 5 min da IA)")
+    if "expiry_minutes" in data and data["expiry_minutes"] not in (1, 3, 5, 15):
+        raise HTTPException(400, "Expiração deve ser 1, 3, 5 ou 15 minutos")
     if "account_mode" in data and data["account_mode"] not in ("PRACTICE", "REAL"):
         raise HTTPException(400, "Modo de conta inválido")
 
@@ -220,6 +221,40 @@ async def market_quotes():
     return await market.quotes(cfg.pairs)
 
 
+@api_router.get("/market/candles")
+async def market_candles(
+    pair: str = Query(...),
+    timeframe: str = Query("5m"),
+    limit: int = Query(48, ge=10, le=120),
+):
+    if pair not in market.VALID_PAIRS:
+        raise HTTPException(400, "Par inválido")
+    if timeframe not in market.TIMEFRAMES:
+        raise HTTPException(400, "Período inválido")
+    try:
+        if pair in market.OTC_PAIRS:
+            size = market.TF_MINUTES[timeframe] * 60
+            df = await broker_manager.candles(pair, count=max(limit + 1, 60), size=size, include_forming=True)
+        else:
+            df = await market.get_live_candles(pair, timeframe)
+    except (BrokerError, RuntimeError) as exc:
+        raise HTTPException(503, str(exc))
+    except Exception as exc:
+        logger.warning("candles %s %s: %s", pair, timeframe, exc)
+        raise HTTPException(503, "Dados de velas indisponíveis")
+
+    return [
+        {
+            "time": timestamp.isoformat(),
+            "open": float(row["Open"]),
+            "high": float(row["High"]),
+            "low": float(row["Low"]),
+            "close": float(row["Close"]),
+        }
+        for timestamp, row in df.tail(limit).iterrows()
+    ]
+
+
 # ---------------------------- sinais ----------------------------
 
 
@@ -236,17 +271,24 @@ async def _execute(pair: str, direction: str, signal_id: Optional[str] = None) -
     if pair.endswith("-OTC") and not broker_manager.connected:
         raise HTTPException(409, "Pares OTC requerem conexão com a corretora (Ajustes → Corretora)")
     cfg = await engine.get_config()
-    ok, reason = await engine.risk_ok(cfg)
+    amount = engine.next_amount(cfg, pair)
+    ok, reason = await engine.risk_ok(cfg, amount)
     if not ok:
         raise HTTPException(400, f"Limite de risco: {reason}")
     try:
-        trade = await engine.open_trade(cfg, pair, direction, signal_id=signal_id)
+        trade = await engine.open_trade(cfg, pair, direction, signal_id=signal_id, amount=amount)
     except (BrokerError, RuntimeError) as exc:
         raise HTTPException(409, str(exc))
     except Exception as exc:
         logger.exception("erro inesperado ao abrir entrada %s %s", pair, direction)
         raise HTTPException(409, f"Não foi possível abrir a entrada agora: {exc}")
-    return {"trade_id": trade.trade_id, "broker": trade.broker, "mode": trade.mode, "amount": trade.amount}
+    return {
+        "trade_id": trade.trade_id,
+        "broker": trade.broker,
+        "mode": trade.mode,
+        "amount": trade.amount,
+        "order_id": trade.order_id,
+    }
 
 
 @api_router.post("/signals/{signal_id}/execute")
@@ -258,7 +300,16 @@ async def execute_signal_route(signal_id: str):
         raise HTTPException(400, "Sinal já processado")
     result = await _execute(doc["pair"], doc["direction"], signal_id=signal_id)
     await dbx.db.signals.update_one(
-        {"signal_id": signal_id}, {"$set": {"status": "executed", "trade_id": result["trade_id"]}}
+        {"signal_id": signal_id},
+        {
+            "$set": {
+                "status": "executed",
+                "trade_id": result["trade_id"],
+                "broker": result["broker"],
+                "mode": result["mode"],
+                "order_id": result["order_id"],
+            }
+        },
     )
     return result
 
@@ -271,9 +322,25 @@ async def manual_trade(payload: ManualTrade):
     return await _execute(payload.pair, payload.direction)
 
 
+def trade_query(status: Optional[str] = None, broker: Optional[str] = None) -> dict:
+    query: dict = {}
+    status_value = (status or "").strip().lower()
+    broker_value = (broker or "").strip().lower()
+    if status_value and status_value not in {"all", "todos"}:
+        query["status"] = status
+    if broker_value and broker_value not in {"all", "todos"}:
+        query["broker"] = broker
+    return query
+
+
 @api_router.get("/trades")
-async def list_trades(limit: int = Query(100, ge=1, le=300)):
-    return await dbx.db.trades.find({}, {"_id": 0}).sort("opened_at", DESCENDING).limit(limit).to_list(limit)
+async def list_trades(
+    limit: int = Query(100, ge=1, le=300),
+    status: Optional[str] = None,
+    broker: Optional[str] = None,
+):
+    query = trade_query(status=status, broker=broker)
+    return await dbx.db.trades.find(query, {"_id": 0}).sort("opened_at", DESCENDING).limit(limit).to_list(limit)
 
 
 # ---------------------------- estatísticas ----------------------------
@@ -359,6 +426,7 @@ app.add_middleware(
 @app.on_event("startup")
 async def startup():
     asyncio.create_task(ensure_indexes())
+    asyncio.create_task(broker_manager.restore_credentials())
     engine.start(app)
 
 
@@ -366,5 +434,5 @@ async def startup():
 async def shutdown():
     engine.stop(app)
     with suppress(Exception):
-        await broker_manager.disconnect()
+        await broker_manager.disconnect(clear_credentials=False)
     dbx.client.close()

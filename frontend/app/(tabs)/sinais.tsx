@@ -10,8 +10,8 @@ import { useToast } from "@/src/components/toast";
 import { Badge, Bar, Button, Card, Chip } from "@/src/components/ui";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
-import type { AppConfig, Signal } from "@/src/types";
-import { pct, price } from "@/src/utils/format";
+import type { AppConfig, Signal, Trade } from "@/src/types";
+import { money, pct, price } from "@/src/utils/format";
 
 type FilterKey = "todos" | "alta" | "executadas" | (string & {});
 
@@ -29,6 +29,11 @@ export default function SinaisScreen() {
     queryFn: () => apiGet<Signal[]>("/signals?limit=100"),
     refetchInterval: 8000,
   });
+  const tradesQ = useQuery({
+    queryKey: ["trades", "open", "iqoption"],
+    queryFn: () => apiGet<Trade[]>("/trades?limit=300&status=open&broker=iqoption"),
+    refetchInterval: 8000,
+  });
 
   const execMut = useMutation({
     mutationFn: (signal_id: string) => apiPost<{ trade_id: string; broker: string }>(`/signals/${signal_id}/execute`),
@@ -36,6 +41,7 @@ export default function SinaisScreen() {
       toast.show(r.broker === "iqoption" ? "Entrada enviada à IQ Option" : "Entrada simulada aberta", "success");
       qc.invalidateQueries({ queryKey: ["signals"] });
       qc.invalidateQueries({ queryKey: ["stats"] });
+      qc.invalidateQueries({ queryKey: ["trades"] });
     },
     onError: (e: Error) => toast.show(e.message, "error"),
   });
@@ -57,6 +63,8 @@ export default function SinaisScreen() {
     if (filter === "todos") return all;
     return all.filter((s) => s.pair === filter);
   }, [signalsQ.data, filter, configQ.data?.min_confidence]);
+
+  const activeBrokerTrades = tradesQ.data ?? [];
 
   const statusBadge = (s: Signal) => {
     if (s.status === "pending") return { label: "AGUARDANDO", kind: "warning" as const };
@@ -94,6 +102,38 @@ export default function SinaisScreen() {
       <FlatList
         data={filtered}
         keyExtractor={(s) => s.signal_id}
+        ListHeaderComponent={
+          <View style={{ gap: spacing.sm, marginBottom: spacing.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={styles.sectionTitle}>Operações abertas na IQ Option</Text>
+              <Badge label={`${activeBrokerTrades.length} ABERTAS`} kind={activeBrokerTrades.length ? "info" : "muted"} />
+            </View>
+            {activeBrokerTrades.length === 0 ? (
+              <Card>
+                <Text style={styles.empty}>
+                  {tradesQ.isLoading ? "Consultando operações..." : "Nenhuma operação aberta registrada na IQ Option."}
+                </Text>
+              </Card>
+            ) : (
+              activeBrokerTrades.map((trade) => (
+                <Card key={trade.trade_id}>
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start" }}>
+                    <View>
+                      <Text style={styles.pairName}>{trade.pair}</Text>
+                      <Text style={styles.tiny}>
+                        {trade.direction === "CALL" ? "COMPRA" : "VENDA"} · {trade.mode} · ordem {trade.order_id ?? "--"}
+                      </Text>
+                    </View>
+                    <Text style={styles.amount}>{money(trade.amount)}</Text>
+                  </View>
+                  <Text style={[styles.tiny, { marginTop: spacing.sm }]}>
+                    Aberta {dayjs(trade.opened_at).format("HH:mm")} · expira {dayjs(trade.expires_at).format("HH:mm")}
+                  </Text>
+                </Card>
+              ))
+            )}
+          </View>
+        }
         contentContainerStyle={{
           paddingHorizontal: spacing.lg,
           paddingBottom: (usesNativeTabs ? insets.bottom : 0) + spacing.xl,
@@ -111,7 +151,9 @@ export default function SinaisScreen() {
         refreshControl={
           <RefreshControl
             refreshing={signalsQ.isRefetching}
-            onRefresh={() => signalsQ.refetch()}
+            onRefresh={() => {
+              void signalsQ.refetch();
+            }}
             tintColor={colors.brandPrimary}
           />
         }
@@ -161,6 +203,7 @@ export default function SinaisScreen() {
                 <Text style={styles.tag}>MACD {macd}</Text>
                 <Text style={styles.tag}>ESTO {ind.stoch_k ?? "--"}</Text>
                 <Text style={styles.tag}>EMA {ind.ema_trend ?? "--"}</Text>
+                <Text style={styles.tag}>Vela {ind.corpo_vela ?? "--"}</Text>
                 {ind.confluencia ? <Text style={styles.tag}>Confluência {ind.confluencia}</Text> : null}
               </View>
 
@@ -192,6 +235,8 @@ const useStyles = makeStyles((colors) => ({
   chipRow: { height: 56, justifyContent: "center" },
   empty: { color: colors.onSurfaceTertiary, fontSize: 13, lineHeight: 19 },
   pairName: { color: colors.onSurface, fontSize: 16, fontWeight: "800" },
+  sectionTitle: { color: colors.onSurface, fontSize: 14, fontWeight: "800" },
+  amount: { color: colors.onSurface, fontSize: 14, fontWeight: "800" },
   tiny: { color: colors.muted, fontSize: 11 },
   confText: { fontSize: 14, fontWeight: "900" },
   dirBadge: {
