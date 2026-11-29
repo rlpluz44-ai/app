@@ -2,7 +2,7 @@ import asyncio
 import logging
 import re
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
 
 import dbx
@@ -298,6 +298,12 @@ async def execute_signal_route(signal_id: str):
         raise HTTPException(404, "Sinal não encontrado")
     if doc["status"] != "pending":
         raise HTTPException(400, "Sinal já processado")
+    exp = doc.get("expires_at")
+    if exp is not None:
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > exp:
+            raise HTTPException(409, "Janela de entrada encerrada — a vela já começou; aguarde a próxima")
     result = await _execute(doc["pair"], doc["direction"], signal_id=signal_id)
     await dbx.db.signals.update_one(
         {"signal_id": signal_id},
@@ -320,6 +326,23 @@ async def execute_signal_route(signal_id: str):
 @api_router.post("/trades/manual")
 async def manual_trade(payload: ManualTrade):
     return await _execute(payload.pair, payload.direction)
+
+
+@api_router.get("/agents")
+async def agents_status():
+    import agents as agents_mod
+
+    cfg = await engine.get_config()
+    tf_sec = market.TF_MINUTES.get(cfg.timeframe, 5) * 60
+    now = datetime.now(timezone.utc).timestamp()
+    next_open = (now // tf_sec + 1) * tf_sec
+    return {
+        "agents": agents_mod.AGENTS,
+        "scan": agents_mod.last_scan,
+        "next_candle_in": int(next_open - now),
+        "timeframe": cfg.timeframe,
+        "entry_window_seconds": engine.ENTRY_WINDOW_SECONDS,
+    }
 
 
 def trade_query(status: Optional[str] = None, broker: Optional[str] = None) -> dict:

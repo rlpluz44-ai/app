@@ -13,6 +13,18 @@ import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
 import type { AppConfig, BrokerStatus, NeuralStatus, Stats } from "@/src/types";
 import { pct } from "@/src/utils/format";
 
+interface AgentsStatus {
+  agents: { id: string; nome: string; descricao: string; peso: number }[];
+  scan: {
+    at: string | null;
+    note: string;
+    best: string | null;
+    pairs: { pair: string; direction: string | null; decisao: string }[];
+  };
+  next_candle_in: number;
+  entry_window_seconds: number;
+}
+
 const MIN_VALIDATION_SAMPLES = 20;
 
 export default function IAScreen() {
@@ -34,6 +46,19 @@ export default function IAScreen() {
     refetchInterval: 15000,
   });
   const statsQ = useQuery({ queryKey: ["stats"], queryFn: () => apiGet<Stats>("/stats"), refetchInterval: 15000 });
+  const agentsQ = useQuery({
+    queryKey: ["agents"],
+    queryFn: () => apiGet<AgentsStatus>("/agents"),
+    refetchInterval: 10000,
+  });
+  const [nowMs, setNowMs] = useState(Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const nextCandleIn = agentsQ.data
+    ? Math.max(0, agentsQ.data.next_candle_in - Math.floor((nowMs - agentsQ.dataUpdatedAt) / 1000))
+    : null;
 
   const trainMut = useMutation({
     mutationFn: () => apiPost<{ started: boolean; message: string }>("/neural/train"),
@@ -308,6 +333,41 @@ export default function IAScreen() {
           })
         )}
 
+        <SectionTitle title="Agentes de monitoramento" />
+        <Card>
+          <Text style={styles.agentNote} testID="agents-next-candle">
+            Próxima vela em {nextCandleIn ?? "--"}s · entrada só nos primeiros{" "}
+            {agentsQ.data?.entry_window_seconds ?? 12}s da vela
+          </Text>
+          <Text style={styles.agentNote} testID="agents-scan-note">
+            {agentsQ.data?.scan?.note ?? "aguardando a primeira vela"}
+            {agentsQ.data?.scan?.best ? ` · melhor: ${agentsQ.data.scan.best}` : ""}
+          </Text>
+          {(agentsQ.data?.agents ?? []).map((a) => (
+            <View key={a.id} style={styles.agentRow} testID={`agent-${a.id}`}>
+              <MaterialDesignIcons name="robot-outline" size={16} color={colors.brandPrimary} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.agentName}>{a.nome}</Text>
+                <Text style={styles.agentDesc}>{a.descricao}</Text>
+              </View>
+            </View>
+          ))}
+          {(agentsQ.data?.scan?.pairs ?? []).slice(0, 6).map((p) => (
+            <View key={p.pair} style={styles.agentRow} testID={`agent-scan-${p.pair}`}>
+              <Text style={[styles.agentName, { width: 96 }]}>{p.pair}</Text>
+              <Text
+                style={[
+                  styles.agentDesc,
+                  { flex: 1, color: p.direction ? (p.direction === "CALL" ? colors.success : colors.error) : colors.muted },
+                ]}
+                numberOfLines={2}
+              >
+                {p.decisao}
+              </Text>
+            </View>
+          ))}
+        </Card>
+
         <SectionTitle title="Filtros ativos" />
         <Card>
           <View style={{ gap: spacing.sm }}>
@@ -368,6 +428,17 @@ export default function IAScreen() {
 }
 
 const useStyles = makeStyles((colors) => ({
+  agentNote: { color: colors.onSurfaceTertiary, fontSize: 12, lineHeight: 17, marginBottom: spacing.xs },
+  agentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingVertical: spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+  },
+  agentName: { color: colors.onSurface, fontSize: 13, fontWeight: "700" },
+  agentDesc: { color: colors.muted, fontSize: 11, lineHeight: 15 },
   screen: { flex: 1, backgroundColor: colors.surface },
   pageHeader: { paddingBottom: spacing.sm },
   eyebrowRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.xs },

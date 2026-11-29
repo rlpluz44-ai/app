@@ -1,0 +1,45 @@
+{
+  "summary": "Iteration 4 (Agon fix + agentes + entrada na abertura da vela). Backend 24/24 pytest passed: all 10 core GET routes return 200 (health, /, config, stats, neural/status, signals, trades, broker/status, market/quotes, agents); no NameError/analisar_agon after the latest backend start, and app.include_router is back. GET /api/agents returns 7 agents in the right order with nome/descricao/peso, entry_window_seconds=12, next_candle_in between 0 and 300, and scan{at,candle_at,note,best,pairs}. Live scan check: candle_at=01:40:00Z (an exact multiple of 300s) and scan.at=01:40:02.8Z (2.8s after the open), 6 OTC pairs, each with 7 agent votes. Expired pending signal (inserted straight into Mongo) -> 409 'Janela de entrada encerrada'; unknown id -> 404; non-pending -> 400. Unit tests of agent_retracao: 50% retracement -> CALL; 85% retracement, 10% retracement and weak impulse (body <50% of range) -> no vote. Unit tests of the coordinator: 1 confirmation is rejected, 2 are accepted, the volatility veto blocks, and nothing enters without the retracement trigger. Code review: tick() now only settles trades and expires signals, and candle_loop sleeps until the open + 0.8s. Closed candles are indexed by IQ 'from' (open time), so the candle that is still forming is correctly dropped. Frontend at 390px: Painel, Sinais, Ajustes and IA load without a red screen or page errors and without horizontal overflow. The 'Agentes de monitoramento' section renders agents-next-candle, agents-scan-note, all 7 agent-<id> rows and 6 agent-scan-<PAR> rows with their decisions. Deprecated packages detected: none. SafeAreaView issues detected: none.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "engine config", "issue": "Current config has timeframe=5m but expiry_minutes=1. Entries are analysed on the 5m candle (retracement + agents) but the order expires 1 min after the open, so the trade outcome is not the 5m candle the agents analysed. horizon_for() rounds 1/5 up to 1 candle, which hides the mismatch. Business decision: align expiry with the timeframe (5 min) or warn the user in the UI."},
+      {"endpoint": "engine.scan_and_enter", "issue": "Signal expires_at = open + 15s (ENTRY_WINDOW_SECONDS + 3) while the stated window is 12s; manual execution from Sinais is still allowed between 12s and 15s. Also, execute_auto_signal does not re-check lateness right before broker_manager.buy (risk_ok and DB calls run after the late check)."},
+      {"endpoint": "GET /api/agents", "issue": "agents.last_scan is only held in memory: any backend restart (including WatchFiles reload) shows 'aguardando a primeira vela' and an empty pairs list for up to 5 minutes."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "IA - Agentes de monitoramento", "issues": [
+        "'Próxima vela em Ns' only updates on the 10s refetch, so the countdown is stale or jumps. Use a local 1s countdown based on next_candle_in.",
+        "There is no loading or error state for agentsQ: if the API fails, the card silently shows '--s' and 'aguardando a primeira vela'.",
+        "Scan rows show only the decision text. The per-agent votes (p.agentes) and the scanned candle time (scan.candle_at) are not shown, so the user cannot see which agents confirmed.",
+        "The 'Filtros ativos' card still lists the old filters (RSI extremo, score neural mínimo) instead of the new rule (retração + ≥2 agentes + veto de volatilidade)."
+      ]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_neurotrade_iter4_agents.py", "/app/test_reports/pytest/pytest_iter4.xml"],
+  "action_items": [
+    "Decide on and align expiry_minutes (1) with timeframe (5m) for the retracement entries, or show a warning in Ajustes.",
+    "Make the signal expires_at match ENTRY_WINDOW_SECONDS (12s) and re-check the elapsed time just before broker_manager.buy in execute_auto_signal.",
+    "Optional: persist agents.last_scan (Mongo state collection) so the IA tab is not empty after a restart.",
+    "Optional UI: add a local countdown, a loading/error state for agentsQ and per-agent vote chips in the scan rows; update the 'Filtros ativos' copy.",
+    "Remove the dead code engine.best_signal (no longer used)."
+  ],
+  "critical_code_review_comments": [
+    "agent_retracao: strength = 1 - |ratio-0.5|, so it only ranges from 0.9 to 1.0 for every valid retracement and barely tells setups apart.",
+    "The retracement ratio is measured from the impulse close and ignores any gap between the impulse close and the retracement open; acceptable for OTC.",
+    "analyze_pair runs the pairs one after another (await in a loop) and neural.predict may block the event loop. The live scan took 2.8s for 6 pairs, which fits the 12s window, but with 12 pairs on weekdays it could approach the limit.",
+    "engine.best_signal is unused dead code."
+  ],
+  "updated_files": ["/app/backend/tests/test_neurotrade_iter4_agents.py"],
+  "success_rate": {"backend": "100%", "frontend": "100%"},
+  "seed_data_creation": "Created TEST_ signals directly in Mongo for the 409 and 400 tests and deleted them by signal_id (verified 0 TEST_ signals and trades left). No trades executed, config untouched, broker not disconnected.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Note: creating or editing files under /app/backend (including tests/) triggers the uvicorn WatchFiles reload, which wipes agents.last_scan; wait for the next 5-min open before checking scan fields. auto_trade=True with IQ Option connected (PRACTICE), so the engine may place real demo orders at candle open. Do not execute signals. Weekend = OTC pairs only.",
+  "rca_of_issue": "Agon error: stray 'resultado = analisar_agon(velas_fechadas)' lines at the end of server.py caused a NameError at import, so the app never mounted the router. The restored server.py has no such reference and the latest backend start logs show no NameError."
+}

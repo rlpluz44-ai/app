@@ -42,6 +42,15 @@
 - [x] Win rate sem empates; bloqueio por saldo simulado insuficiente
 - Nota honesta: 90% de acerto não é atingível de forma confiável; acerto filtrado real por par 38–73% (hoje só USDCAD passa o piso)
 
+## Implementado (2026-11-29)
+- [x] Corrigido "erro do Agon": server.py tinha `analisar_agon(...)` solto no fim do arquivo (NameError) e havia perdido `include_router` e rotas (/stats, /neural/*, /trades/manual, /signals/{id}/execute) — restaurado da versão íntegra
+- [x] Entrada no começo da vela: `engine.candle_loop` dorme até a abertura exata da vela + 0,8s; analisa só velas fechadas; ordem só nos primeiros 12s (rechecado antes da compra); sinal expira na abertura + 12s; execução manual fora da janela → 409
+- [x] Entradas de retração: `agents.agent_retracao` (impulso ≥50% do range + retração de 30–70% a favor da EMA21) é o gatilho obrigatório
+- [x] Equipe de 7 agentes (`backend/agents.py`): Retração, Tendência, Momentum, Bandas (STAR MILLION), Pano+Seta, Neural, Volatilidade (veto ADX<18). O coordenador exige retração + ≥2 confirmações e escolhe o par com maior score. `GET /api/agents` + seção na aba IA
+- [x] `tick()` de 20s agora só liquida e expira sinais (não entra mais no meio da vela)
+- Backtest honesto da retração no 5m (8 pares, 30 dias): 46–53% de acerto, sem vantagem estatística — informado ao usuário
+- Pendente de decisão do usuário: config atual tem expiração de 1 min com velas de 5 min
+
 ## Backlog priorizado
 - **P0**: nenhum pendente
 - **P1**: gráfico de candles por sinal; notificações quando a IA abrir entrada (só com pedido explícito do usuário)

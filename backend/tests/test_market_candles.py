@@ -80,29 +80,6 @@ def test_market_candles_rejects_unknown_timeframe():
     assert exc.value.status_code == 400
 
 
-def test_red_candle_put_signal_only_accepts_closed_bearish_candle():
-    index = pd.date_range("2026-11-15T12:00:00Z", periods=3, freq="5min")
-    frame = pd.DataFrame(
-        {
-            "Open": [1.100, 1.090, 1.080],
-            "High": [1.105, 1.095, 1.085],
-            "Low": [1.095, 1.075, 1.065],
-            "Close": [1.102, 1.080, 1.070],
-        },
-        index=index,
-    )
-
-    signal = server.market.red_candle_put_signal(frame)
-
-    assert signal is not None
-    assert signal["direction"] == "PUT"
-    assert signal["indicators"]["origem"] == "VELA VERMELHA"
-
-    green = frame.copy()
-    green.loc[green.index[-1], "Close"] = 1.083
-    assert server.market.red_candle_put_signal(green) is None
-
-
 @pytest.mark.parametrize(
     ("direction", "start", "drift", "pullback", "last_move", "expected"),
     [
@@ -133,3 +110,49 @@ def test_pano_seta_signal_matches_buy_and_sell_rules(
     assert direction in {"buy", "sell"}
     assert signal["direction"] == expected
     assert signal["indicators"]["origem"] == "SCRIPT PANO+SETA ROXA"
+
+
+def test_star_million_signal_matches_buy_and_sell_rules():
+    index = pd.date_range("2026-11-15T12:00:00Z", periods=120, freq="1min")
+
+    close_buy = [100.0] * 120
+    open_buy = [100.0] * 120
+    close_buy[-2] = 99.0
+    close_buy[-1] = 101.0
+    open_buy[-2] = 99.0
+    open_buy[-1] = 99.0
+    buy_frame = pd.DataFrame(
+        {
+            "Open": open_buy,
+            "High": [value + 0.1 for value in close_buy],
+            "Low": [value - 0.1 for value in close_buy],
+            "Close": close_buy,
+        },
+        index=index,
+    )
+
+    close_sell = [100.0] * 120
+    open_sell = [100.0] * 120
+    close_sell[-2] = 101.0
+    close_sell[-1] = 99.0
+    open_sell[-2] = 101.0
+    open_sell[-1] = 101.0
+    sell_frame = pd.DataFrame(
+        {
+            "Open": open_sell,
+            "High": [value + 0.1 for value in close_sell],
+            "Low": [value - 0.1 for value in close_sell],
+            "Close": close_sell,
+        },
+        index=index,
+    )
+
+    buy = server.market.star_million_signal(buy_frame)
+    sell = server.market.star_million_signal(sell_frame)
+
+    assert buy is not None
+    assert buy["direction"] == "CALL"
+    assert buy["indicators"]["origem"] == "STAR MILLION 1.0"
+    assert sell is not None
+    assert sell["direction"] == "PUT"
+    assert sell["indicators"]["origem"] == "STAR MILLION 1.0"

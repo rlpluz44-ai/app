@@ -136,36 +136,13 @@ async def open_trade(
     amt = amount if amount is not None else cfg.stake
     if not broker_manager.connected:
         raise BrokerError("IQ Option desconectada; ordens simuladas estão desativadas")
-
-    executed_pair = pair
-    try:
-        order_id = await broker_manager.buy(executed_pair, direction, amt, cfg.expiry_minutes)
-    except BrokerError as exc:
-        unavailable = any(marker in str(exc).lower() for marker in (
-            "suspenso", "indisponível", "not available", "suspended", "temporarily unavailable"
-        ))
-        fallback_pair = f"{pair}-OTC" if not pair.endswith("-OTC") else None
-        supported_otc = {"EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"}
-        if unavailable and fallback_pair and pair in supported_otc:
-            try:
-                await broker_manager.refresh_available_pairs([fallback_pair])
-            except Exception:
-                pass
-            if fallback_pair not in broker_manager.suspended_pairs:
-                logger.info("ativo %s indisponível; tentando fallback %s", pair, fallback_pair)
-                executed_pair = fallback_pair
-                order_id = await broker_manager.buy(executed_pair, direction, amt, cfg.expiry_minutes)
-            else:
-                raise
-        else:
-            raise
-
+    order_id = await broker_manager.buy(pair, direction, amt, cfg.expiry_minutes)
     broker_name, mode, entry_price = "iqoption", cfg.account_mode, None
 
     trade = Trade(
         trade_id=str(uuid.uuid4()),
         signal_id=signal_id,
-        pair=executed_pair,
+        pair=pair,
         direction=direction,
         amount=amt,
         broker=broker_name,
@@ -217,21 +194,6 @@ async def execute_auto_signal(cfg: AppConfig, signal: dict) -> bool:
         },
     )
     return True
-
-
-def best_signal(signals: list[dict]) -> dict | None:
-    candle_times = [signal.get("candle_at") for signal in signals if signal.get("candle_at") is not None]
-    if candle_times:
-        latest_candle = max(candle_times)
-        signals = [signal for signal in signals if signal.get("candle_at") == latest_candle]
-    return max(
-        signals,
-        key=lambda signal: (
-            signal.get("indicators", {}).get("origem") == "SCRIPT PANO+SETA ROXA",
-            float(signal["confidence"]),
-        ),
-        default=None,
-    )
 
 
 async def settle_trade(trade_doc: dict, cfg: AppConfig):
@@ -312,92 +274,130 @@ async def tick():
         {"$set": {"status": "expired"}},
     )
 
-    # 2) geração de sinais — respeita o horário de operação (seg–sex, janelas configuradas)
-    weekend_otc_allowed = weekend and broker_manager.connected and any(
-        pair.endswith("-OTC") for pair in cfg.pairs
-    )
-    if cfg.schedule_enabled and not schedule_ok(cfg, allow_weekend_otc=weekend_otc_allowed, now=brt_now):
-        return
-    if cfg.auto_trade:
-        pending_signals = await dbx.db.signals.find(
-            {"status": "pending", "expires_at": {"$gte": now}}
-        ).to_list(100)
-        active_pairs = set(pairs_for_session(cfg.pairs, weekend))
-        pending_signals = [signal for signal in pending_signals if signal.get("pair") in active_pairs]
-        candidate = best_signal(pending_signals)
-        if candidate:
-            await execute_auto_signal(cfg, candidate)
-            return
+    # 2) a geração de sinais e as entradas acontecem SÓ na abertura de cada vela (candle_loop)
 
-    candidates = []
-    for pair in pairs_for_session(cfg.pairs, weekend):
-        is_otc = pair.endswith("-OTC")
-        pred_df = None
+
+ENTRY_WINDOW_SECONDS = 12  # a ordem precisa sair nos primeiros segundos da vela nova
+_last_scanned_open: float = 0.0
+
+
+async def _closed_candles(pair: str, cfg: AppConfig, open_ts: float):
+    """Velas fechadas até a abertura da vela atual. Garante que a última vela é a que
+    acabou de fechar (evita analisar dado atrasado e entrar no meio da vela)."""
+    import pandas as pd
+
+    tf_sec = candle_size_seconds(cfg.timeframe)
+    expected_last = pd.Timestamp(open_ts - tf_sec, unit="s", tz="UTC")
+    for _attempt in range(3):
+        df = None
         if broker_manager.connected:
             try:
-                pred_df = await broker_manager.candles(
-                    pair, count=500, size=candle_size_seconds(cfg.timeframe)
-                )
+                df = await broker_manager.candles(pair, count=300, size=tf_sec, include_forming=True)
             except Exception as exc:
                 logger.warning("candles IQ Option %s: %s", pair, exc)
-                if is_otc:
-                    continue
-        elif is_otc:
-            continue
-
-        if pred_df is None:
+                if pair.endswith("-OTC"):
+                    return None
+        elif pair.endswith("-OTC"):
+            return None
+        if df is None:
+            interval, period = market.TIMEFRAMES.get(cfg.timeframe, market.TIMEFRAMES["5m"])
             try:
-                pred_df = await market.get_candles(pair, cfg.timeframe)
+                df = await asyncio.to_thread(market._download, pair, interval, period, True)
             except Exception as exc:
                 logger.warning("candles %s: %s", pair, exc)
-                continue
+                return None
+        if df.index.tz is None:
+            df.index = df.index.tz_localize("UTC")
+        df = df[df.index < pd.Timestamp(open_ts, unit="s", tz="UTC")]
+        if len(df) and df.index[-1] >= expected_last:
+            return df
+        await asyncio.sleep(2)
+    return None  # feed não trouxe a vela recém-fechada a tempo
 
-        pred = market.red_candle_put_signal(pred_df) if cfg.sell_on_red_candle else None
-        if pred is None:
-            pred = market.pano_seta_signal(pred_df)
-        if pred:
-            snap = market.latest_snapshot(pred_df, cfg.timeframe)
-            if not snap or not snap["fresh"]:
-                pred = None
-        if pred is None:
-            pred = await neural.predict(
-                pair,
-                cfg.timeframe,
-                df=pred_df,
-                min_conf=cfg.min_confidence,
-                aggressive=cfg.aggressive_mode,
-            )
-        if not pred:
-            continue
-        if await dbx.db.signals.count_documents(
-            {
-                "pair": pair,
-                "candle_at": pred["candle_at"],
-                "status": {"$in": ["pending", "executed", "no_trade"]},
-            }
-        ):
-            continue
 
+async def scan_and_enter(open_ts: float):
+    """Na abertura da vela: todos os agentes analisam todos os pares em paralelo,
+    o coordenador escolhe a melhor entrada e a ordem é enviada imediatamente."""
+    import time as _time
+
+    import agents
+
+    cfg = await get_config()
+    candle_open = datetime.fromtimestamp(open_ts, tz=timezone.utc)
+    brt_now = datetime.now(BRT)
+    weekend = brt_now.weekday() >= 5
+    weekend_otc_allowed = weekend and broker_manager.connected and any(p.endswith("-OTC") for p in cfg.pairs)
+    if cfg.schedule_enabled and not schedule_ok(cfg, allow_weekend_otc=weekend_otc_allowed, now=brt_now):
+        agents.record_scan(candle_open, [], None, "fora do horário de operação")
+        return
+
+    pairs = pairs_for_session(cfg.pairs, weekend)
+    frames = await asyncio.gather(*[_closed_candles(p, cfg, open_ts) for p in pairs])
+    reports = []
+    for pair, df in zip(pairs, frames):
+        if df is None or len(df) < 60:
+            reports.append({"pair": pair, "direction": None, "score": 0, "agentes": [], "decisao": "sem dados da vela"})
+            continue
+        try:
+            reports.append(await agents.analyze_pair(pair, cfg, df))
+        except Exception as exc:
+            logger.warning("agentes falharam em %s: %s", pair, exc)
+
+    entries = [r for r in reports if r.get("direction")]
+    best = max(entries, key=lambda r: r["score"], default=None)
+    late = _time.time() - open_ts
+    note = f"{len(entries)} entrada(s) possível(is) entre {len(pairs)} pares"
+    if best and late > ENTRY_WINDOW_SECONDS:
+        note = f"melhor entrada {best['pair']} descartada — análise terminou {late:.0f}s após a abertura"
+        logger.info(note)
+        best_doc = None
+    elif best:
         signal = Signal(
             signal_id=str(uuid.uuid4()),
-            pair=pair,
-            direction=pred["direction"],
-            confidence=round(pred["confidence"], 4),
-            price=pred["price"],
-            candle_at=pred["candle_at"],
-            indicators=pred["indicators"],
-            expires_at=now + timedelta(minutes=cfg.expiry_minutes),
+            pair=best["pair"],
+            direction=best["direction"],
+            confidence=best["confidence"],
+            price=best["price"],
+            candle_at=candle_open,
+            indicators={**best["indicators"], "agentes": best["agentes"], "atraso_s": round(late, 1)},
+            expires_at=candle_open + timedelta(seconds=ENTRY_WINDOW_SECONDS),
         )
-        candidates.append(signal.to_mongo())
+        best_doc = signal.to_mongo()
+        await dbx.db.signals.insert_one(dict(best_doc))
+        logger.info("agentes: melhor entrada %s %s score=%.2f (%.1fs após abertura)",
+                    best["pair"], best["direction"], best["score"], late)
+        # confere de novo o atraso logo antes da ordem — nunca entra no meio da vela
+        if _time.time() - open_ts > ENTRY_WINDOW_SECONDS:
+            await dbx.db.signals.update_one({"signal_id": signal.signal_id}, {"$set": {"status": "expired"}})
+            note = f"entrada {best['pair']} cancelada — janela de {ENTRY_WINDOW_SECONDS}s encerrada"
+            logger.info(note)
+        else:
+            await execute_auto_signal(cfg, best_doc)
+    else:
+        best_doc = None
+    agents.record_scan(candle_open, reports, best if best_doc else None, note)
 
-    best = best_signal(candidates)
-    if best:
-        await dbx.db.signals.insert_one(best)
-        logger.info(
-            "melhor sinal do ciclo %s %s conf=%.1f%% entre %d candidatas",
-            best["pair"], best["direction"], best["confidence"] * 100, len(candidates),
-        )
-        await execute_auto_signal(cfg, best)
+
+async def candle_loop():
+    """Dorme até a abertura exata da próxima vela e dispara a varredura dos agentes."""
+    import time as _time
+
+    global _last_scanned_open
+    while True:
+        try:
+            cfg = await get_config()
+            tf_sec = candle_size_seconds(cfg.timeframe)
+            now = _time.time()
+            next_open = (now // tf_sec + 1) * tf_sec
+            await asyncio.sleep(max(0.0, next_open - now) + 0.8)
+            if next_open != _last_scanned_open:
+                _last_scanned_open = next_open
+                await scan_and_enter(next_open)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("varredura dos agentes falhou")
+            await asyncio.sleep(5)
 
 
 async def train_all(pairs: list[str], timeframe: str):
@@ -524,9 +524,11 @@ async def engine_loop():
 def start(app) -> None:
     if not hasattr(app.state, "engine_task"):
         app.state.engine_task = asyncio.create_task(engine_loop())
+        app.state.candle_task = asyncio.create_task(candle_loop())
 
 
 def stop(app) -> None:
-    task = getattr(app.state, "engine_task", None)
-    if task:
-        task.cancel()
+    for name in ("engine_task", "candle_task"):
+        task = getattr(app.state, name, None)
+        if task:
+            task.cancel()

@@ -157,30 +157,60 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def red_candle_put_signal(df: pd.DataFrame, min_body_ratio: float = 0.15) -> dict | None:
-    """Gera PUT apenas na vela fechada anterior, exigindo corpo vermelho suficiente."""
-    if df is None or len(df) < 2:
+def star_million_signal(df: pd.DataFrame) -> dict | None:
+    """Replica as condições de entrada do indicador STAR MILLION 1.0."""
+    if df is None or len(df) < 101:
         return None
-    open_price = float(df["Open"].iloc[-1])
-    close = float(df["Close"].iloc[-1])
-    high = float(df["High"].iloc[-1])
-    low = float(df["Low"].iloc[-1])
-    candle_range = high - low
-    if candle_range <= 0 or close >= open_price:
+
+    close = df["Close"]
+    high = df["High"]
+    low = df["Low"]
+    open_price = df["Open"]
+    hlc3 = (high + low + close) / 3
+
+    base = hlc3.rolling(10).mean()
+    hlc3_std = hlc3.rolling(10).std()
+    high_band = base + hlc3_std * 2
+    low_band = base - hlc3_std * 2
+
+    base_2 = close.rolling(20).mean()
+    close_std_20 = close.rolling(20).std()
+    high_band_2 = base + close_std_20 * 2
+    low_band_2 = base_2 - close_std_20 * 2
+
+    media = close.rolling(20).mean()
+    up_band = media + close_std_20 * 2.5
+    down_band = media - close_std_20 * 2.5
+    expo = close.ewm(span=100, adjust=False).mean()
+
+    last = -1
+    previous_close = close.shift(1)
+
+    c1 = previous_close.iloc[last] < low_band.iloc[last] and open_price.iloc[last] < low_band.iloc[last] and close.iloc[last] >= low_band.iloc[last]
+    v1 = previous_close.iloc[last] > high_band.iloc[last] and open_price.iloc[last] > high_band.iloc[last] and close.iloc[last] <= high_band.iloc[last]
+    c2 = previous_close.iloc[last] < down_band.iloc[last] and down_band.iloc[last] > open_price.iloc[last] and down_band.iloc[last] <= close.iloc[last]
+    v2 = previous_close.iloc[last] > up_band.iloc[last] and up_band.iloc[last] < open_price.iloc[last] and up_band.iloc[last] <= close.iloc[last]
+    c3 = previous_close.iloc[last] < low_band_2.iloc[last] and low_band_2.iloc[last] > open_price.iloc[last] and close.iloc[last] >= low_band_2.iloc[last]
+    v3 = previous_close.iloc[last] > high_band_2.iloc[last] and high_band_2.iloc[last] < open_price.iloc[last] and close.iloc[last] < high_band_2.iloc[last]
+    rt1 = high.iloc[last] > up_band.iloc[last] and close.iloc[last] <= up_band.iloc[last] and expo.iloc[last] >= up_band.iloc[last]
+    rt2 = low.iloc[last] < down_band.iloc[last] and close.iloc[last] >= down_band.iloc[last] and expo.iloc[last] <= down_band.iloc[last]
+
+    buy = bool(c1 or c2 or c3 or rt2)
+    sell = bool(v1 or v2 or v3 or rt1)
+    if buy == sell:
         return None
-    body_ratio = abs(close - open_price) / candle_range
-    if body_ratio < min_body_ratio:
-        return None
+
     return {
-        "direction": "PUT",
+        "direction": "CALL" if buy else "PUT",
         "confidence": 1.0,
-        "price": close,
-        "candle_at": df.index[-1].to_pydatetime(),
+        "price": float(close.iloc[last]),
+        "candle_at": df.index[last].to_pydatetime(),
         "indicators": {
-            "origem": "VELA VERMELHA",
-            "corpo_vermelho": round(body_ratio, 3),
-            "abertura": open_price,
-            "fechamento": close,
+            "origem": "STAR MILLION 1.0",
+            "banda_inferior": round(float(low_band.iloc[last]), 8),
+            "banda_superior": round(float(high_band.iloc[last]), 8),
+            "ema_100": round(float(expo.iloc[last]), 8),
+            "condicao": "COMPRAR" if buy else "VENDER",
         },
     }
 
