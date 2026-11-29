@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
-import dayjs from "dayjs";
 import { FlatList, RefreshControl, ScrollView, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -11,7 +10,7 @@ import { Badge, Bar, Button, Card, Chip } from "@/src/components/ui";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
 import type { AppConfig, Signal, Trade } from "@/src/types";
-import { money, pct, price } from "@/src/utils/format";
+import { brTime, money, pct, price } from "@/src/utils/format";
 
 type FilterKey = "todos" | "alta" | "executadas" | (string & {});
 
@@ -127,7 +126,7 @@ export default function SinaisScreen() {
                     <Text style={styles.amount}>{money(trade.amount)}</Text>
                   </View>
                   <Text style={[styles.tiny, { marginTop: spacing.sm }]}>
-                    Aberta {dayjs(trade.opened_at).format("HH:mm")} · expira {dayjs(trade.expires_at).format("HH:mm")}
+                    Aberta {brTime(trade.opened_at)} · expira {brTime(trade.expires_at)}
                   </Text>
                 </Card>
               ))
@@ -168,7 +167,7 @@ export default function SinaisScreen() {
                 <View style={{ flex: 1 }}>
                   <Text style={styles.pairName}>{item.pair}</Text>
                   <Text style={styles.tiny}>
-                    {dayjs(item.created_at).format("HH:mm")} · preço {price(item.price)}
+                    {brTime(item.created_at)} · preço {price(item.price)}
                   </Text>
                 </View>
                 <View

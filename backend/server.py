@@ -334,12 +334,15 @@ async def agents_status():
 
     cfg = await engine.get_config()
     tf_sec = market.TF_MINUTES.get(cfg.timeframe, 5) * 60
-    now = datetime.now(timezone.utc).timestamp()
+    now = broker_manager.now()
     next_open = (now // tf_sec + 1) * tf_sec
     return {
         "agents": agents_mod.AGENTS,
         "scan": agents_mod.last_scan,
-        "next_candle_in": int(next_open - now),
+        "broker_time": now,
+        "clock_source": "IQ Option" if broker_manager.connected else "servidor",
+        "clock_offset_ms": round(broker_manager.clock_offset() * 1000),
+        "next_candle_in": round(next_open - now, 1),
         "timeframe": cfg.timeframe,
         "entry_window_seconds": engine.ENTRY_WINDOW_SECONDS,
     }
@@ -390,7 +393,7 @@ async def stats():
         except BrokerError:
             balance = sim_balance
 
-    curve_rows = sorted(settled[:20], key=lambda t: t.get("closed_at") or datetime.min)
+    curve_rows = sorted(settled[:20], key=lambda t: t.get("closed_at") or datetime.min.replace(tzinfo=timezone.utc))
     curve, acc = [], 0.0
     for t in curve_rows:
         acc += float(t.get("profit") or 0)

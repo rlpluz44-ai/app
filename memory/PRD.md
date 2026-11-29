@@ -51,6 +51,11 @@
 - Backtest honesto da retração no 5m (8 pares, 30 dias): 46–53% de acerto, sem vantagem estatística — informado ao usuário
 - Pendente de decisão do usuário: config atual tem expiração de 1 min com velas de 5 min
 
+## Implementado (2026-11-29, parte 2)
+- [x] Horário da corretora: `BrokerManager.clock_offset()/now()` usa `timesync.server_timestamp` da IQ Option; abertura das velas, janela de 12s e atraso calculados no relógio da corretora; `/api/agents` expõe broker_time/clock_offset_ms
+- [x] Horários das entradas corrigidos: Mongo `tz_aware=True` (datas com +00:00) e `brTime()` no app (Brasília UTC-3, data automática para outros dias) — antes apareciam 3h adiantados em celulares no fuso do Brasil
+- [x] Robô animado (`src/components/agents-robot.tsx`, no Painel e na aba IA): radar girando e agentes acendendo em sequência enquanto rastreiam → "Vela aberta — agentes votando" com contagem da janela → "Oportunidade encontrada! ENTRADA COMPRA/VENDA · PAR" com os agentes que concordaram em verde (só quando a ordem foi realmente enviada); relógio da corretora ao vivo
+
 ## Backlog priorizado
 - **P0**: nenhum pendente
 - **P1**: gráfico de candles por sinal; notificações quando a IA abrir entrada (só com pedido explícito do usuário)

@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
-import dayjs from "dayjs";
 import { Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -12,7 +11,7 @@ import { Button, Card, Chip, SectionTitle } from "@/src/components/ui";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
 import type { AppConfig, BrokerStatus } from "@/src/types";
-import { maskEmail, money } from "@/src/utils/format";
+import { brTime, maskEmail, money } from "@/src/utils/format";
 
 const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
 const OTC_LIST = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"].map((p) => `${p}-OTC`);
@@ -516,7 +515,7 @@ export default function AjustesScreen() {
             <Text style={styles.hint}>
               AVISO DE RISCO — Operar no mercado financeiro com dinheiro real envolve risco de perda. A IA aumenta a
               probabilidade de acerto, mas não garante lucro. Última atualização:{" "}
-              {cfg ? dayjs(cfg.updated_at).format("DD/MM HH:mm") : "--"}.
+              {cfg ? brTime(cfg.updated_at, false, true) : "--"}.
             </Text>
           </View>
         </Card>

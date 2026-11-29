@@ -4,7 +4,7 @@ import { ScrollView, Text, View } from "react-native";
 
 import { makeStyles, spacing, useTheme } from "@/src/theme";
 import type { Candle, Signal, Trade } from "@/src/types";
-import { price } from "@/src/utils/format";
+import { brTime, parseUtc, price } from "@/src/utils/format";
 
 type CandleMonitorProps = {
   pair: string;
@@ -29,16 +29,9 @@ type EntryMarker = {
 
 const CHART_HEIGHT = 170;
 const BAR_STEP = 18;
-const BRASILIA_TIME_ZONE = "America/Sao_Paulo";
 
 function formatBrasiliaTime(timestamp: string | number, withSeconds = false) {
-  return new Intl.DateTimeFormat("pt-BR", {
-    timeZone: BRASILIA_TIME_ZONE,
-    hour: "2-digit",
-    minute: "2-digit",
-    ...(withSeconds ? { second: "2-digit" } : {}),
-    hour12: false,
-  }).format(new Date(timestamp));
+  return brTime(timestamp, withSeconds);
 }
 
 export function CandleMonitor({ pair, timeframe, candles, signals, trades, updatedAt, loading, error }: CandleMonitorProps) {
@@ -89,15 +82,15 @@ export function CandleMonitor({ pair, timeframe, candles, signals, trades, updat
           label: isScriptSignal ? "SCRIPT" : signal.status === "pending" ? "Sinal" : "Executada",
         };
       }),
-  ].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  ].sort((a, b) => parseUtc(b.timestamp) - parseUtc(a.timestamp));
 
   const plottedMarkers = entryMarkers.flatMap((marker) => {
-    const timestamp = Date.parse(marker.timestamp);
+    const timestamp = parseUtc(marker.timestamp);
     if (!Number.isFinite(timestamp) || !visible.length) return [];
     let nearestIndex = -1;
     let nearestDistance = Number.POSITIVE_INFINITY;
     visible.forEach((candle, index) => {
-      const distance = Math.abs(Date.parse(candle.time) - timestamp);
+      const distance = Math.abs(parseUtc(candle.time) - timestamp);
       if (distance < nearestDistance) {
         nearestDistance = distance;
         nearestIndex = index;

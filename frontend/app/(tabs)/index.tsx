@@ -3,7 +3,6 @@ import * as Haptics from "expo-haptics";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 import { useRouter } from "expo-router";
-import dayjs from "dayjs";
 import { Platform, Pressable, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -12,10 +11,11 @@ import { AgonLogo } from "@/src/components/agon-logo";
 import { CandleMonitor } from "@/src/components/candle-monitor";
 import { useToast } from "@/src/components/toast";
 import { Badge, Bar, Button, Card, Chip, SectionTitle, Sparkline, StatTile } from "@/src/components/ui";
+import { AgentsRobot } from "@/src/components/agents-robot";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
 import type { AppConfig, BrokerStatus, Candle, Direction, Quote, Signal, Stats, Trade } from "@/src/types";
-import { money, pct, price, signedMoney } from "@/src/utils/format";
+import { brTime, money, pct, price, signedMoney } from "@/src/utils/format";
 
 const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
 
@@ -274,6 +274,10 @@ export default function PainelScreen() {
           <Sparkline values={stats?.equity_curve ?? []} />
         </Card>
 
+        {/* Robô: agentes trabalhando */}
+        <SectionTitle title="Robô de agentes" />
+        <AgentsRobot />
+
         {/* Controle do motor */}
         <Card style={styles.motorCard}>
           <View style={styles.motorHeader}>
@@ -400,7 +404,7 @@ export default function PainelScreen() {
                     <Text style={[styles.tiny, executed && { color: colors.success }]}>
                       {executed ? executionLabel : `${pct(s.confidence)} confiança`}
                     </Text>
-                    <Text style={styles.tiny}>{dayjs(s.created_at).format("HH:mm")}</Text>
+                    <Text style={styles.tiny}>{brTime(s.created_at)}</Text>
                   </View>
                   {executed && s.broker === "iqoption" && s.order_id ? (
                     <Text style={styles.tiny}>Ordem {s.order_id}</Text>
@@ -483,7 +487,7 @@ export default function PainelScreen() {
                       {t.pair} · {money(t.amount)}
                     </Text>
                     <Text style={styles.tiny}>
-                      {dayjs(t.opened_at).format("HH:mm")} · {t.broker === "iqoption" ? "IQ Option" : "simulado"}
+                      {brTime(t.opened_at)} · {t.broker === "iqoption" ? "IQ Option" : "simulado"}
                     </Text>
                   </View>
                   <View style={{ alignItems: "flex-end", gap: 2 }}>

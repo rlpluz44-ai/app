@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import time
+from collections import deque
 
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,27 @@ class BrokerManager:
         self.suspended_pairs: set[str] = set()
         self.auto_reconnect = False
         self.lock = asyncio.Lock()
+        self._offsets: deque = deque(maxlen=20)
+
+    def clock_offset(self) -> float:
+        """Diferença (s) entre o relógio do servidor da IQ Option e o local.
+        Usa o maior desvio recente para compensar o atraso de entrega do timeSync."""
+        if self.connected and self.client:
+            try:
+                ts = self.client.api.timesync.server_timestamp
+                if ts:
+                    ts = float(ts)
+                    ts = ts / 1000 if ts > 1e11 else ts
+                    off = ts - time.time()
+                    if abs(off) < 300:
+                        self._offsets.append(off)
+            except Exception:
+                pass
+        return max(self._offsets) if self._offsets else 0.0
+
+    def now(self) -> float:
+        """Horário atual da corretora (epoch em segundos)."""
+        return time.time() + self.clock_offset()
 
     async def connect(self, email: str, password: str, mode: str) -> float:
         async with self.lock:

@@ -114,3 +114,28 @@ export interface Stats {
   equity_curve: number[];
   recent_trades: Trade[];
 }
+
+export interface AgentVote {
+  id: string;
+  nome: string;
+  voto: string | null;
+  forca: number;
+  motivo: string;
+}
+
+export interface AgentsStatus {
+  agents: { id: string; nome: string; descricao: string; peso: number }[];
+  scan: {
+    at: string | null;
+    candle_at: string | null;
+    note: string;
+    best: string | null;
+    pairs: { pair: string; direction: string | null; decisao: string; agentes?: AgentVote[] }[];
+  };
+  broker_time: number;
+  clock_source: string;
+  clock_offset_ms: number;
+  next_candle_in: number;
+  timeframe: string;
+  entry_window_seconds: number;
+}

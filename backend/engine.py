@@ -156,7 +156,7 @@ async def open_trade(
     )
     await dbx.db.trades.insert_one(trade.to_mongo())
     logger.info(
-        "entrada aberta %s %s %s US$%.2f (%s%s)",
+        "entrada aberta %s %s %s R$%.2f (%s%s)",
         pair, direction, trade.trade_id[:8], amt, broker_name,
         " · soros" if trade.soros_level else "",
     )
@@ -246,13 +246,14 @@ async def settle_trade(trade_doc: dict, cfg: AppConfig):
             else:
                 _soros[trade.pair] = 0.0
             await dbx.db.state.update_one({"_id": "soros"}, {"$set": {"carry": _soros}}, upsert=True)
-        logger.info("entrada liquidada %s: %s (US$%.2f)", trade.trade_id[:8], status, profit)
+        logger.info("entrada liquidada %s: %s (R$%.2f)", trade.trade_id[:8], status, profit)
     except Exception as exc:
         logger.warning("liquidação %s falhou: %s", trade.trade_id[:8], exc)
 
 
 async def tick():
     cfg = await get_config()
+    broker_manager.clock_offset()  # amostra o relógio da corretora a cada ciclo
     now = utcnow()
     brt_now = datetime.now(BRT)
     weekend = brt_now.weekday() >= 5
@@ -345,7 +346,7 @@ async def scan_and_enter(open_ts: float):
 
     entries = [r for r in reports if r.get("direction")]
     best = max(entries, key=lambda r: r["score"], default=None)
-    late = _time.time() - open_ts
+    late = broker_manager.now() - open_ts
     note = f"{len(entries)} entrada(s) possível(is) entre {len(pairs)} pares"
     if best and late > ENTRY_WINDOW_SECONDS:
         note = f"melhor entrada {best['pair']} descartada — análise terminou {late:.0f}s após a abertura"
@@ -367,12 +368,15 @@ async def scan_and_enter(open_ts: float):
         logger.info("agentes: melhor entrada %s %s score=%.2f (%.1fs após abertura)",
                     best["pair"], best["direction"], best["score"], late)
         # confere de novo o atraso logo antes da ordem — nunca entra no meio da vela
-        if _time.time() - open_ts > ENTRY_WINDOW_SECONDS:
+        if broker_manager.now() - open_ts > ENTRY_WINDOW_SECONDS:
             await dbx.db.signals.update_one({"signal_id": signal.signal_id}, {"$set": {"status": "expired"}})
             note = f"entrada {best['pair']} cancelada — janela de {ENTRY_WINDOW_SECONDS}s encerrada"
             logger.info(note)
         else:
-            await execute_auto_signal(cfg, best_doc)
+            executed = await execute_auto_signal(cfg, best_doc)
+            if not executed:
+                note = f"oportunidade em {best['pair']} encontrada, mas a entrada não foi enviada (execução automática desligada ou limite de risco)"
+                best_doc = None
     else:
         best_doc = None
     agents.record_scan(candle_open, reports, best if best_doc else None, note)
@@ -387,7 +391,7 @@ async def candle_loop():
         try:
             cfg = await get_config()
             tf_sec = candle_size_seconds(cfg.timeframe)
-            now = _time.time()
+            now = broker_manager.now()
             next_open = (now // tf_sec + 1) * tf_sec
             await asyncio.sleep(max(0.0, next_open - now) + 0.8)
             if next_open != _last_scanned_open:

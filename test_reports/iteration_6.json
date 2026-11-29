@@ -1,0 +1,35 @@
+{
+  "summary": "Iteration 6 retest PASSED. Backend (tz_aware Motor): every datetime from /api/trades, /api/signals, /api/stats, /api/neural/status, /api/agents and /api/config includes +00:00. There are 0 naive values, the endpoints return 200, and there is no TypeError for naive/aware comparison in the logs. Frontend brTime(): the times are IDENTICAL with timezone_id America/Sao_Paulo and UTC on Painel (active signals and latest trades), Sinais (open/expiry time and signal time), IA (trained at) and Ajustes (last update), and they match Brasília time (opened_at 2026-11-28T00:21:04+00:00 => 21:21). The robot's 'Horário da corretora' clock matches: a live trade opened at 02:00:03Z shows as 23:00, with 'Aberta 23:00 · expira 23:01'. Robot observed across the 23:05 candle: 'Vela aberta — agentes votando...' with the subtitle 'analisando a vela que acabou de fechar em todos os pares' and 'janela de entrada: 12s→1s', then back to 'Agentes rastreando 6 pares' and 'próxima vela em 288s'. 'Oportunidade encontrada!' appeared only for the 23:00 scan, where the order was actually sent (order 14495431809). The IA tab shows a single countdown with no decimal. At 390px: scrollWidth=390 on all 4 tabs and 0 console errors.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "engine logs", "issue": "Engine logs show 'US$5.00' while the UI shows R$. Cosmetic only."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Painel/Sinais", "issues": ["Signals and trades from the previous day show only HH:MM with no date (e.g. 21:20 from 27/11 next to 23:00 from 28/11). Consider showing dd/mm when the date is not today."]}
+    ],
+    "react_native_issues": [
+      {"component": "NativeTabs", "issue": "Still imports from 'expo-router/unstable-native-tabs'. Reference: /app/frontend/app/(tabs)/_layout.tsx:3"}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_neurotrade_iter6_tz.py", "/app/test_reports/pytest/pytest_iter6.xml"],
+  "action_items": [
+    "Optional: migrate 'expo-router/unstable-native-tabs' to 'expo-router/native-tabs' (_layout.tsx:3)",
+    "Optional: add the date (dd/mm) to signal and trade times that are not from today"
+  ],
+  "critical_code_review_comments": [
+    "engine.scan_and_enter: when execute_auto_signal returns False, the signal document stays inserted in db.signals with its default status, so it can still appear in Sinais/Painel even though scan.best is cleared. This may be intended for manual execution.",
+    "format.ts brTime uses a fixed UTC-3 offset. Correct for Brazil since 2019 (no DST)."
+  ],
+  "updated_files": ["/app/backend/tests/test_neurotrade_iter6_tz.py (new test file; creating it triggered one WatchFiles backend reload at 01:59:26Z, after which the IQ Option broker was still connected)"],
+  "success_rate": {"backend": "100% (10/10)", "frontend": "100%"},
+  "seed_data_creation": "None. No trades, signals or config changes were made by the tester. The trade at 02:00Z was opened by the engine's own auto-execution.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Run pytest with EXPO_PUBLIC_BACKEND_URL exported (frontend/.env uses EXPO_PUBLIC_BACKEND_URL, not EXPO_BACKEND_URL). To compare timezones, use browser.new_context(timezone_id=...). Sinais trade rows have no testIDs, so read the body text instead.",
+  "rca_of_issue": ""
+}

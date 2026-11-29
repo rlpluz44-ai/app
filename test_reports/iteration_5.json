@@ -1,0 +1,50 @@
+{
+  "summary": "Iteration 5. Broker clock works. GET /api/agents returns broker_time from the IQ Option server (clock_source='IQ Option', offset between -90 and -359 ms), and next_candle_in matches broker_time % 300. Two scans ran live at 01:50:00 and 01:55:00 UTC. In both, scan.candle_at was exactly the candle open and scan.at came 2.8 s and 2.2 s later. The AgentsRobot component works on the Painel and IA tabs at 390px: 7 chips light up one after another, the broker clock (BRT) moves forward each second, the 'próxima vela' countdown goes down, and at 22:55:00 the panel switched to 'Vela aberta — agentes votando' with 'janela de entrada: 12s'→1s, then back to scanning (288s). No overflow and no console errors. The 'Oportunidade encontrada' phase did not happen during the test (0 entries; the agents vetoed or were waiting for retração), so it was checked only by reading the code. Main problem, not fixed: entry and signal times (Sinais, Painel and the candle monitor) are still wrong for a user whose device is set to BRT. The API returns datetimes with no timezone (e.g. '2026-11-28T00:21:04.379'). dayjs and new Date() read them as device-local time, so a device in America/Sao_Paulo shows '00:22' for an entry made at 21:22 BRT, a 3h error, while the robot clock shows 22:56. This is exactly what the user asked to fix ('horário das entradas').",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/trades, GET /api/signals (and every datetime read from Mongo)", "issue": "Datetimes are serialized with no timezone (opened_at '2026-11-28T00:21:04.379000', candle_at '2026-11-28T00:15:00'). Motor is created without tz_aware=True (dbx.py:9), so it returns naive UTC values. Clients then read them as local time. This is the root cause of the wrong entry times.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "engine.scan_and_enter", "issue": "The return value of execute_auto_signal() (False when auto_trade is off, risk/goal limits block the trade, or the broker fails) is ignored. record_scan still marks best=pair, so the robot shows 'Oportunidade encontrada! ENTRADA COMPRA · PAR' even when no order was placed. engine.py:376-379"},
+      {"endpoint": "Trade/Signal timestamps", "issue": "opened_at, created_at and expires_at use utcnow() (server clock), not broker_manager.now(). The offset is small (<0.4 s), but expires_at=utcnow()+expiry does not match how IQ Option actually sets expiry (minute boundary). engine.py:155, models.py:87,106"},
+      {"endpoint": "agents.record_scan", "issue": "scan.at uses datetime.now() (server clock), while candle_at uses broker time. The difference is small but inconsistent."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Sinais/Painel entry times", "issue": "dayjs(trade.opened_at).format('HH:mm') and dayjs(item.created_at) read the timezone-less string as device-local and do not convert to BRT. On a BRT device they show UTC times (00:22 instead of 21:22). Confirmed with a Playwright context using timezone_id=America/Sao_Paulo. sinais.tsx:130,171; index.tsx:408,491", "testID": "n/a", "priority": "HIGH"},
+      {"component": "candle-monitor.tsx", "issue": "formatBrasiliaTime(new Date(naive)) and Date.parse(marker.timestamp) also read the time as local. On a BRT device the time is shifted 3h and the markers can land on the wrong candle. candle-monitor.tsx:41,92-100", "testID": "n/a", "priority": "HIGH"}
+    ],
+    "integration_issues": [
+      {"flow": "Robot 'found' phase", "issue": "Shows ENTRADA even when the order was not executed (see backend minor issue). scanAgeS uses the device clock (Date.now()) against scan.at from the server. If the device clock is off by more than 90 s, the 'found' phase can be skipped or shown for too long. Prefer brokerTime - scan.at. agents-robot.tsx:60", "affected_testIDs": ["agents-robot-title", "agents-robot-subtitle"]}
+    ],
+    "design_issues": [
+      {"screen": "Painel/IA - AgentsRobot", "issues": ["During 'Vela aberta — agentes votando' the subtitle still shows the previous candle's note ('0 entrada(s)...'). Better: 'analisando N pares…' until scan.candle_at matches the current candle", "The IA tab has a second countdown 'Próxima vela em 225.1s' with a decimal (ia.tsx:49,329) that differs from the robot's (225s). It is redundant; round it or remove it"]}
+    ],
+    "react_native_issues": [
+      {"component": "expo-router/unstable-native-tabs", "issue": "Console warning: `expo-router/unstable-native-tabs` is deprecated; use `expo-router/native-tabs`. Reference: /app/frontend/app/(tabs)/_layout.tsx:3"},
+      {"component": "Intl timeZone on Hermes", "issue": "toLocaleTimeString with timeZone 'America/Sao_Paulo' (agents-robot.tsx:94) needs full Intl timezone support. Check it on an Android/Hermes build, or format BRT manually (UTC-3) as a fallback."}
+    ]
+  },
+  "test_report_links": ["/app/tests/test_iter5_broker_clock.py", "/app/test_reports/pytest/iter5_broker_clock.xml", "/app/test_reports/ui2/iter5_painel_robot.jpg", "/app/test_reports/ui2/iter5_ia_robot.jpg", "/app/test_reports/ui2/iter5_voting.jpg", "/app/test_reports/ui2/iter5_after.jpg"],
+  "action_items": [
+    "HIGH: make every datetime returned by the API timezone-aware. Use AsyncIOMotorClient(MONGO_URL, tz_aware=True) in dbx.py, or a serializer that appends 'Z'/+00:00.",
+    "HIGH: in the frontend, format trade/signal times in BRT (or in the broker's time) with a helper that treats timezone-less strings as UTC, e.g. dayjs.utc(x).tz('America/Sao_Paulo') or Intl with timeZone. Apply it in sinais.tsx:130,171, index.tsx:408,491 and candle-monitor.tsx:41,92-100.",
+    "Only record_scan best (and the robot 'ENTRADA') when execute_auto_signal() returned True. Otherwise show 'oportunidade encontrada — entrada não enviada (motivo)'.",
+    "Optional: use broker_manager.now() for opened_at/created_at/scan.at, and compute scanAgeS from brokerTime in agents-robot.tsx.",
+    "Migrate expo-router/unstable-native-tabs to expo-router/native-tabs.",
+    "Remove the duplicate countdown with a decimal on the IA tab (ia.tsx:329), or round it."
+  ],
+  "critical_code_review_comments": [
+    "broker.clock_offset() keeps the max of the last 20 samples. Because it is called 2x per GET /agents plus once per tick, the window covers only a few seconds and the offset swings between -90 and -359 ms. That is acceptable, but a timeSync that stops arriving would never be detected. Consider checking how old the last timeSync is.",
+    "candle_loop and the delay check correctly use broker_manager.now(), and the scan runs at open+0.8 s.",
+    "agents-robot.tsx: tfSec = parseInt('5m') works for 1m/5m/15m (the only timeframes TF_MINUTES supports)."
+  ],
+  "updated_files": ["/app/tests/test_iter5_broker_clock.py"],
+  "success_rate": {"backend": "100% (5 passed; the candle-alignment test was skipped by timing and checked manually twice: 01:50 and 01:55 UTC)", "frontend": "85% (robot/clock/voting OK; entry times wrong on BRT devices)"},
+  "seed_data_creation": "None. No entries, config changes or disconnects were made, and nothing was written in /app/backend.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run the tests with `export $(grep EXPO_PUBLIC_BACKEND_URL frontend/.env)` (the frontend .env uses EXPO_PUBLIC_BACKEND_URL). To reproduce the timezone bug, use browser.new_context(timezone_id='America/Sao_Paulo'): the default Playwright context runs in UTC and hides the bug. The voting phase can be seen 0-12 s after each 5-minute boundary.",
+  "rca_of_issue": "Wrong entry times: pymongo/motor returns naive datetimes by default (tz_aware=False), so FastAPI serializes them with no offset. The JS Date parser and dayjs treat ISO date-time strings without an offset as LOCAL time. The UTC value is therefore displayed as if it were already local time, which on BRT devices is +3h off compared with the broker clock. Reproduce: open /sinais in a BRT browser and compare the times with the 'Horário da corretora' clock. Fix: tz-aware datetimes in the backend and BRT formatting in the frontend."
+}

@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
-import dayjs from "dayjs";
 import { Animated, Easing, RefreshControl, ScrollView, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -10,20 +9,9 @@ import { useToast } from "@/src/components/toast";
 import { Badge, Bar, Button, Card, SectionTitle, StatTile } from "@/src/components/ui";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
-import type { AppConfig, BrokerStatus, NeuralStatus, Stats } from "@/src/types";
-import { pct } from "@/src/utils/format";
-
-interface AgentsStatus {
-  agents: { id: string; nome: string; descricao: string; peso: number }[];
-  scan: {
-    at: string | null;
-    note: string;
-    best: string | null;
-    pairs: { pair: string; direction: string | null; decisao: string }[];
-  };
-  next_candle_in: number;
-  entry_window_seconds: number;
-}
+import type { AgentsStatus, AppConfig, BrokerStatus, NeuralStatus, Stats } from "@/src/types";
+import { brTime, pct } from "@/src/utils/format";
+import { AgentsRobot } from "@/src/components/agents-robot";
 
 const MIN_VALIDATION_SAMPLES = 20;
 
@@ -51,14 +39,6 @@ export default function IAScreen() {
     queryFn: () => apiGet<AgentsStatus>("/agents"),
     refetchInterval: 10000,
   });
-  const [nowMs, setNowMs] = useState(Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
-  const nextCandleIn = agentsQ.data
-    ? Math.max(0, agentsQ.data.next_candle_in - Math.floor((nowMs - agentsQ.dataUpdatedAt) / 1000))
-    : null;
 
   const trainMut = useMutation({
     mutationFn: () => apiPost<{ started: boolean; message: string }>("/neural/train"),
@@ -326,7 +306,7 @@ export default function IAScreen() {
                 </View>
                 <Text style={styles.tiny}>
                   Sem filtro: {pct(m.accuracy, 1)} · confiança mín. {pct(m.threshold ?? 0.55)} ·{" "}
-                  {m.selective_samples ?? 0} entradas testadas · treinado em {dayjs(m.trained_at).format("DD/MM HH:mm")}
+                  {m.selective_samples ?? 0} entradas testadas · treinado em {brTime(m.trained_at, false, true)}
                 </Text>
               </Card>
             );
@@ -334,10 +314,10 @@ export default function IAScreen() {
         )}
 
         <SectionTitle title="Agentes de monitoramento" />
-        <Card>
+        <AgentsRobot />
+        <Card style={{ marginTop: spacing.md }}>
           <Text style={styles.agentNote} testID="agents-next-candle">
-            Próxima vela em {nextCandleIn ?? "--"}s · entrada só nos primeiros{" "}
-            {agentsQ.data?.entry_window_seconds ?? 12}s da vela
+            Entrada só nos primeiros {agentsQ.data?.entry_window_seconds ?? 12}s da vela, no horário da corretora
           </Text>
           <Text style={styles.agentNote} testID="agents-scan-note">
             {agentsQ.data?.scan?.note ?? "aguardando a primeira vela"}
