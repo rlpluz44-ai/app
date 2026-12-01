@@ -78,7 +78,7 @@ class ConfigUpdate(BaseModel):
     soros_enabled: Optional[bool] = None
     sell_on_red_candle: Optional[bool] = None
     expiry_minutes: Optional[int] = None
-    min_confidence: Optional[float] = Field(default=None, ge=0.5, le=0.75)
+    min_confidence: Optional[float] = Field(default=None, ge=0.5, le=0.60)
     aggressive_mode: Optional[bool] = None
     pairs: Optional[List[str]] = None
     timeframe: Optional[str] = None
@@ -437,6 +437,69 @@ async def neural_status():
     )
     return {"models": models, "training": engine._training["running"], "progress": engine._training["progress"]}
 
+ # ---------------------------- AUTO-TRADE: EXECUTOR DOS AGENTES ----------------------------
+# Sem isso os agentes só analisam e nunca entram
+
+async def auto_trade_loop():
+    """Consome sinais 'pending' dos agentes e executa sozinho."""
+    await asyncio.sleep(0.5)  # olha o banco a cada meio segundo
+    logger.info("AUTO-TRADE LOOP INICIADO - agentes vão executar sozinhos agora")
+
+    while True:
+        try:
+            cfg = await engine.get_config()
+
+            # 1. Se auto_trade desligado no painel, só espera
+            if not cfg.auto_trade:
+                await asyncio.sleep(0.5)  # olha o banco a cada meio segundo
+                continue
+
+            # 2. Busca sinais pendentes que ainda não expiraram
+            now = datetime.now(timezone.utc)
+            pending = await dbx.db.signals.find(
+                {"status": "pending", "expires_at": {"$gt": now}}
+            ).sort("created_at", ASCENDING).limit(5).to_list(5)
+
+            for doc in pending:
+                # 3. Trava de segurança: só entra se ainda está na janela da vela
+                exp = doc.get("expires_at")
+                if exp is not None and exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                
+                # Se faltar menos de 3s para expirar, pula - não dá tempo de entrar
+                if exp and (exp - now).total_seconds() < 3:
+                    await dbx.db.signals.update_one(
+                        {"signal_id": doc["signal_id"]},
+                        {"$set": {"status": "expired"}}
+                    )
+                    continue
+
+                # 4. Executa de verdade
+                try:
+                    result = await _execute(doc["pair"], doc["direction"], signal_id=doc["signal_id"])
+                    await dbx.db.signals.update_one(
+                        {"signal_id": doc["signal_id"]},
+                        {"$set": {
+                            "status": "executed",
+                            "trade_id": result["trade_id"],
+                            "broker": result["broker"],
+                            "mode": result["mode"],
+                            "order_id": result["order_id"],
+                        }}
+                    )
+                    logger.info(f"AUTO-ENTRADA EXECUTADA: {doc['pair']} {doc['direction']} | trade={result['trade_id']}")
+                except Exception as e:
+                    # Se der erro de risco, não fica tentando em loop infinito
+                    logger.warning(f"AUTO-ENTRADA FALHOU {doc['pair']} {doc['direction']}: {e}")
+                    await dbx.db.signals.update_one(
+                        {"signal_id": doc["signal_id"]},
+                        {"$set": {"status": "failed", "error": str(e)}}
+                    )
+
+        except Exception as e:
+            logger.error(f"Erro no auto_trade_loop: {e}")
+
+        await asyncio.sleep(1)  # verifica a cada 1 segundo
 
 app.include_router(api_router)
 
@@ -445,7 +508,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_origins=["*"],
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*"]
 )
 
 
@@ -453,6 +516,7 @@ app.add_middleware(
 async def startup():
     asyncio.create_task(ensure_indexes())
     asyncio.create_task(broker_manager.restore_credentials())
+    # asyncio.create_task(auto_trade_loop())  # <-- COMENTA COM # PARA TESTAR
     engine.start(app)
 
 
@@ -462,3 +526,4 @@ async def shutdown():
     with suppress(Exception):
         await broker_manager.disconnect(clear_credentials=False)
     dbx.client.close()
+

@@ -30,8 +30,7 @@ AGENTS = [
      "descricao": "Veto: bloqueia mercado sem tendência (ADX baixo) ou volatilidade anormal"},
 ]
 AGENT_BY_ID = {a["id"]: a for a in AGENTS}
-
-MIN_CONFIRMATIONS = 2  # além do gatilho de retração
+MIN_CONFIRMATIONS = 1  # além do gatilho de retração - Neural + 1 já basta para testar
 TOTAL_WEIGHT = sum(a["peso"] for a in AGENTS)
 
 # último relatório de varredura (exibido no app)
@@ -40,7 +39,6 @@ last_scan: dict = {"at": None, "candle_at": None, "pairs": [], "best": None, "no
 
 def _vote(direction, forca, motivo):
     return {"voto": direction, "forca": round(float(max(0.0, min(1.0, forca))), 2), "motivo": motivo}
-
 
 def agent_retracao(df) -> dict:
     """Impulso (vela -2) + retração (vela -1) que devolve 30–70% do corpo sem anular o impulso."""
@@ -57,17 +55,20 @@ def agent_retracao(df) -> dict:
         return _vote(None, 0, "vela de impulso sem corpo")
     if body < rng * 0.5 or (avg_body and body < avg_body * 0.8):
         return _vote(None, 0, "impulso fraco")
-    trend_up = rc > float(ema21.iloc[-1])
-    if ic > io and rc < ro:  # impulso de alta + retração de baixa
-        ratio = (ic - rc) / body
-        if 0.3 <= ratio <= 0.7 and rc > io and trend_up:
-            return _vote("CALL", 1 - abs(ratio - 0.5) * 2 * 0.5, f"retração de {ratio:.0%} no impulso de alta")
-    if ic < io and rc > ro:  # impulso de baixa + retração de alta
-        ratio = (rc - ic) / body
-        if 0.3 <= ratio <= 0.7 and rc < io and not trend_up:
-            return _vote("PUT", 1 - abs(ratio - 0.5) * 2 * 0.5, f"retração de {ratio:.0%} no impulso de baixa")
-    return _vote(None, 0, "sem retração válida")
 
+    # CASO 1 - Impulso de alta + retração de baixa
+    if ic > io and rc < ro:
+        ratio = (ic - rc) / body
+        if 0.3 <= ratio <= 0.7 and rc > io:
+            return _vote("PUT", 1 - abs(ratio - 0.5) * 2 * 0.5, f"retração de {ratio:.0%} no impulso de alta")
+
+    # CASO 2 - Impulso de baixa + retração de alta
+    if ic < io and rc > ro:
+        ratio = (rc - ic) / body
+        if 0.3 <= ratio <= 0.7 and rc < io:
+            return _vote("CALL", 1 - abs(ratio - 0.5) * 2 * 0.5, f"retração de {ratio:.0%} no impulso de baixa")
+
+    return _vote(None, 0, "sem retração válida")
 
 def agent_tendencia(df, feats) -> dict:
     c = df["Close"]
@@ -115,9 +116,8 @@ async def agent_neural(pair, cfg, df) -> dict:
 
 def agent_volatilidade(feats) -> dict:
     adx, atr_pct = feats["adx"], feats["atr_norm"] * 100
-    if adx < neural.MIN_ADX:
-        return {"veto": True, "motivo": f"ADX {adx:.0f} — mercado lateral"}
-    if atr_pct > 0.6:
+    # Veto só se volatilidade estiver EXTREMAMENTE anormal, não por ADX baixo
+    if atr_pct > 1.0:
         return {"veto": True, "motivo": f"volatilidade anormal (ATR {atr_pct:.2f}%)"}
     return {"veto": False, "motivo": f"ADX {adx:.0f} · ATR {atr_pct:.3f}%"}
 
@@ -144,24 +144,26 @@ async def analyze_pair(pair: str, cfg, df) -> dict:
     report["agentes"].append({"id": "volatilidade", "nome": AGENT_BY_ID["volatilidade"]["nome"],
                               "voto": "VETO" if vol["veto"] else "OK", "forca": 0, "motivo": vol["motivo"]})
 
-    trigger = votes["retracao"]["voto"]
+    trigger = votes["neural"]["voto"] or votes["retracao"]["voto"] or votes["pano_seta"]["voto"]
+    trigger_source = "neural" if votes["neural"]["voto"] else ("retracao" if votes["retracao"]["voto"] else "pano_seta")
+    
     if vol["veto"]:
         report["decisao"] = "vetado: " + vol["motivo"]
         return report
     if trigger is None:
-        report["decisao"] = "aguardando retração"
+        report["decisao"] = "aguardando sinal"
         return report
 
-    agree = [aid for aid, v in votes.items() if aid != "retracao" and v["voto"] == trigger]
+    agree = [aid for aid, v in votes.items() if aid != trigger_source and v["voto"] == trigger]
     oppose = [aid for aid, v in votes.items() if v["voto"] not in (None, trigger)]
-    w_agree = sum(AGENT_BY_ID[a]["peso"] * votes[a]["forca"] for a in agree + ["retracao"])
+    w_agree = sum(AGENT_BY_ID[a]["peso"] * votes[a]["forca"] for a in agree + [trigger_source])
     w_oppose = sum(AGENT_BY_ID[a]["peso"] * votes[a]["forca"] for a in oppose)
     score = w_agree - w_oppose
     report.update(direction=trigger, score=round(score, 3),
                   confidence=round(float(np.clip(0.5 + score / (2 * TOTAL_WEIGHT), 0.5, 0.99)), 4),
                   consenso=f"{len(agree) + 1}/6")
     if len(agree) < MIN_CONFIRMATIONS:
-        report["decisao"] = f"retração sem confirmação ({len(agree)}/{MIN_CONFIRMATIONS} agentes)"
+        report["decisao"] = f"sinal sem confirmação ({len(agree)}/{MIN_CONFIRMATIONS} agentes)"
         report["direction"] = None
         return report
     if w_oppose >= w_agree / 2:
@@ -170,17 +172,5 @@ async def analyze_pair(pair: str, cfg, df) -> dict:
         return report
     report["decisao"] = f"ENTRADA {trigger} — {len(agree) + 1} agentes de acordo"
     report["price"] = snap["price"]
-    report["indicators"] = {**snap["indicators"], "origem": "AGENTES · RETRAÇÃO",
-                            "consenso": report["consenso"], "score_agentes": report["score"]}
+    report["indicators"] = {**snap["indicators"], "origem": "AGENTES · RETRAÇÃO", "consenso": report["consenso"], "score_agentes": report["score"]}
     return report
-
-
-def record_scan(candle_open: datetime, reports: list[dict], best: dict | None, note: str = "") -> None:
-    last_scan.update(
-        at=datetime.now(timezone.utc).isoformat(),
-        candle_at=candle_open.isoformat(),
-        pairs=[{k: r.get(k) for k in ("pair", "direction", "score", "confidence", "consenso", "decisao", "agentes")}
-               for r in sorted(reports, key=lambda r: r.get("score") or 0, reverse=True)],
-        best=best["pair"] if best else None,
-        note=note,
-    )
