@@ -104,11 +104,10 @@ def test_pairs_only_invalid(s):
 # --- trades
 def test_manual_otc_without_broker(s):
     r = s.post(f"{BASE_URL}/api/trades/manual", json={"pair": "EURUSD-OTC", "direction": "CALL"})
-    assert r.status_code in (400, 502), r.text
+    assert r.status_code in (400, 409), r.text
     if r.status_code == 400:
         pytest.skip(f"blocked by risk limit: {r.text}")
-    # NOTE: via public ingress a 502 body is replaced by Cloudflare HTML -> message lost (known bug)
-    assert "Pares OTC requerem conexão com a corretora" in r.text, "502 body replaced by proxy HTML"
+    assert "Pares OTC requerem conexão com a corretora" in r.text
 
 
 def test_manual_invalid_direction(s):

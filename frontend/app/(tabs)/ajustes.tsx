@@ -15,9 +15,9 @@ import { brTime, maskEmail, money } from "@/src/utils/format";
 
 const PAIR_LIST = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "EURGBP"];
 const OTC_LIST = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"].map((p) => `${p}-OTC`);
+const FIXED_FX_PAIRS = new Set([...PAIR_LIST, ...OTC_LIST]);
 const EXPIRY_OPTIONS = [1, 3, 5, 15];
 const CONFIDENCE_OPTIONS = [0.55, 0.6, 0.65, 0.7];
-const TIMEFRAME_OPTIONS = ["1m", "5m", "15m"] as const;
 
 function num(s: string): number {
   return parseFloat(s.replace(",", "."));
@@ -39,6 +39,13 @@ export default function AjustesScreen() {
 
   const cfg = configQ.data;
   const broker = brokerQ.data;
+  const binaryPairsQ = useQuery({
+    queryKey: ["binary-pairs"],
+    queryFn: () => apiGet<{ pairs: string[] }>("/broker/binary-pairs"),
+    enabled: !!broker?.connected,
+    refetchInterval: 60000,
+  });
+  const additionalBinaryPairs = (binaryPairsQ.data?.pairs ?? []).filter((pair) => !FIXED_FX_PAIRS.has(pair));
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -68,16 +75,20 @@ export default function AjustesScreen() {
 
   const connectMut = useMutation({
     mutationFn: () =>
-      apiPost<{ connected: boolean }>("/broker/connect", {
+      apiPost<{ connected: boolean; mode: "PRACTICE" | "REAL" }>("/broker/connect", {
         email: email.trim(),
         password,
         mode: cfg?.account_mode ?? "PRACTICE",
       }),
-    onSuccess: () => {
+    onSuccess: (result) => {
       setPassword("");
-      toast.show("Conectado à IQ Option com sucesso", "success");
+      toast.show(
+        `Conectado à IQ Option · entradas automáticas ativadas (${result.mode === "REAL" ? "REAL" : "DEMO"})`,
+        "success",
+      );
       qc.invalidateQueries({ queryKey: ["broker"] });
       qc.invalidateQueries({ queryKey: ["config"] });
+      qc.invalidateQueries({ queryKey: ["binary-pairs"] });
     },
     onError: (e: Error) => toast.show(e.message, "error"),
   });
@@ -240,6 +251,33 @@ export default function AjustesScreen() {
           )}
         </Card>
 
+        <SectionTitle title="Execução do Agon" />
+        <Card>
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <View style={{ flex: 1, paddingRight: spacing.md }}>
+              <Text style={styles.cardTitle}>Entradas automáticas</Text>
+              <Text style={styles.hint}>
+                {cfg?.auto_trade ? "Ativo" : "Pausado"} · modo {cfg?.account_mode === "REAL" ? "REAL" : "DEMO"}
+              </Text>
+            </View>
+            <Switch
+              testID="auto-trade-switch"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: !!cfg?.auto_trade }}
+              value={!!cfg?.auto_trade}
+              disabled={!cfg || updateConfig.isPending}
+              onValueChange={(value) => updateConfig.mutate({ auto_trade: value })}
+              trackColor={{ false: colors.surfaceTertiary, true: colors.success }}
+              thumbColor="#FFFFFF"
+              ios_backgroundColor={colors.surfaceTertiary}
+            />
+          </View>
+          <Text style={styles.hint}>
+            Quando ativo, o Agon pode enviar ordens à IQ Option no modo selecionado. É necessário estar conectado e
+            dentro do horário de operação; sinal aprovado, saldo e limites de risco continuam obrigatórios.
+          </Text>
+        </Card>
+
         {/* Banca e entradas */}
         <SectionTitle title="Banca e entradas" />
         <Card>
@@ -357,20 +395,12 @@ export default function AjustesScreen() {
             </Pressable>
           </View>
 
-          <Text style={styles.sub}>VELA ANALISADA PELA IA</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
-            {TIMEFRAME_OPTIONS.map((timeframe) => (
-              <Chip
-                key={timeframe}
-                testID={`timeframe-chip-${timeframe}`}
-                label={timeframe}
-                active={cfg?.timeframe === timeframe}
-                onPress={() => updateConfig.mutate({ timeframe })}
-              />
-            ))}
-          </ScrollView>
+          <Text style={styles.sub}>ENTRADA AUTOMÁTICA DO AGON</Text>
+          <Text style={styles.hint} testID="agon-original-policy">
+            EURUSD-OTC · vela de 1 minuto · R$ 2 por entrada · retração confirmada de 30–70%.
+          </Text>
 
-          <Text style={styles.sub}>EXPIRAÇÃO DA ENTRADA</Text>
+          <Text style={styles.sub}>EXPIRAÇÃO DA ENTRADA MANUAL</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
             {EXPIRY_OPTIONS.map((m) => (
               <Chip
@@ -434,6 +464,29 @@ export default function AjustesScreen() {
             ))}
           </ScrollView>
 
+          <Text style={styles.sub}>
+            OUTROS PARES BINÁRIOS IQ OPTION{binaryPairsQ.isLoading ? " · CARREGANDO" : ""}
+          </Text>
+          {binaryPairsQ.error ? (
+            <Text style={styles.hint}>Não foi possível consultar os pares binários. Verifique a conexão com a IQ Option.</Text>
+          ) : !broker?.connected ? (
+            <Text style={styles.hint}>Conecte a IQ Option para carregar a lista completa de pares binários.</Text>
+          ) : additionalBinaryPairs.length ? (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
+              {additionalBinaryPairs.map((pair) => (
+                <Chip
+                  key={pair}
+                  testID={`pair-chip-${pair}`}
+                  label={pair.replace("-OTC", " OTC")}
+                  active={cfg?.pairs?.includes(pair)}
+                  onPress={() => togglePair(pair)}
+                />
+              ))}
+            </ScrollView>
+          ) : (
+            <Text style={styles.hint}>Nenhum par adicional retornado pela IQ Option.</Text>
+          )}
+
           <Text style={styles.sub}>OTC · DISPONÍVEL 24H (REQUER CORRETORA CONECTADA)</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.sm, paddingVertical: spacing.sm }}>
             {OTC_LIST.map((p) => (
@@ -447,8 +500,7 @@ export default function AjustesScreen() {
             ))}
           </ScrollView>
           <Text style={styles.hint}>
-            A IA monitora apenas os pares selecionados. Pares OTC usam o feed da corretora e o modelo é treinado
-            automaticamente ao conectar. Timeframe atual: velas de {cfg?.timeframe ?? "5m"}.
+            Os modelos neurais são uma ferramenta separada. O Agon original opera somente EURUSD-OTC, com entrada fixa de R$ 2, vela de 1 minuto e retração de 30–70%.
           </Text>
         </Card>
 

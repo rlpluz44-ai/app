@@ -49,7 +49,7 @@ export default function SinaisScreen() {
   const chips = useMemo(() => {
     return [
       { key: "todos" as FilterKey, label: "Todos" },
-      { key: "alta" as FilterKey, label: "Alta confiança" },
+      { key: "alta" as FilterKey, label: "Aprovados" },
       ...operatedPairs.map((p) => ({ key: p as FilterKey, label: p })),
       { key: "executadas" as FilterKey, label: "Executadas" },
     ];
@@ -57,7 +57,9 @@ export default function SinaisScreen() {
 
   const filtered = useMemo(() => {
     const all = signalsQ.data ?? [];
-    if (filter === "alta") return all.filter((s) => s.confidence >= (configQ.data?.min_confidence ?? 0.62));
+    if (filter === "alta") return all.filter(
+      (s) => s.indicators?.origem === "AGON · RETRAÇÃO" || s.confidence >= (configQ.data?.min_confidence ?? 0.65),
+    );
     if (filter === "executadas") return all.filter((s) => s.status === "executed");
     if (filter === "todos") return all;
     return all.filter((s) => s.pair === filter);
@@ -69,6 +71,7 @@ export default function SinaisScreen() {
     if (s.status === "pending") return { label: "AGUARDANDO", kind: "warning" as const };
     if (s.status === "executed") return { label: "EXECUTADA", kind: "info" as const };
     if (s.status === "no_trade") return { label: "FORA DOS LIMITES", kind: "muted" as const };
+    if (s.status === "failed") return { label: "FALHA NA ENTRADA", kind: "error" as const };
     return { label: "EXPIRADO", kind: "muted" as const };
   };
 
@@ -76,7 +79,7 @@ export default function SinaisScreen() {
     <View style={styles.screen}>
       <View style={{ paddingTop: insets.top + spacing.md, paddingHorizontal: spacing.lg, paddingBottom: spacing.sm }}>
         <Text style={styles.title}>Sinais neurais</Text>
-        <Text style={styles.subtitle}>Entradas geradas pela rede neural em tempo real</Text>
+        <Text style={styles.subtitle}>Sinais do Agon e análises de mercado em tempo real</Text>
       </View>
 
       {/* Filtros — chrome fixo, nunca dentro da lista */}
@@ -189,12 +192,17 @@ export default function SinaisScreen() {
 
               <View style={{ marginTop: spacing.md, gap: 6 }}>
                 <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                  <Text style={styles.tiny}>Confiança da IA</Text>
+                  <Text style={styles.tiny}>
+                    {ind.origem === "AGON · RETRAÇÃO" ? "Padrão Agon confirmado" : "Confiança da IA"}
+                  </Text>
                   <Text style={[styles.confText, { color: isCall ? colors.success : colors.error }]} testID={`signal-confidence-${item.pair}`}>
-                    {pct(item.confidence)}
+                    {ind.origem === "AGON · RETRAÇÃO" ? "30–70%" : pct(item.confidence)}
                   </Text>
                 </View>
-                <Bar value={item.confidence} color={isCall ? colors.success : colors.error} />
+                <Bar
+                  value={ind.origem === "AGON · RETRAÇÃO" ? 1 : item.confidence}
+                  color={isCall ? colors.success : colors.error}
+                />
               </View>
 
               <View style={styles.tagRow}>
@@ -219,6 +227,7 @@ export default function SinaisScreen() {
                 )}
                 {ind.acerto_hist ? <Text style={styles.tiny}>Acerto no teste {ind.acerto_hist}%</Text> : null}
               </View>
+              {item.error ? <Text style={[styles.tiny, { color: colors.error, marginTop: spacing.sm }]}>{item.error}</Text> : null}
             </Card>
           );
         }}

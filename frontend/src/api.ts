@@ -6,6 +6,9 @@ if (!BASE) {
 
 async function handle<T>(response: Response): Promise<T> {
   if (!response.ok) {
+    if (response.status === 502) {
+      throw new Error("O backend está temporariamente indisponível. Tente novamente.");
+    }
     let detail = `Erro ${response.status}`;
     try {
       const body = await response.json();

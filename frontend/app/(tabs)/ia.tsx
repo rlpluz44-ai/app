@@ -9,9 +9,9 @@ import { useToast } from "@/src/components/toast";
 import { Badge, Bar, Button, Card, SectionTitle, StatTile } from "@/src/components/ui";
 import { usesNativeTabs } from "@/src/navigation";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
-import type { AgentsStatus, AppConfig, BrokerStatus, NeuralStatus, Stats } from "@/src/types";
+import type { NeuralScanStatus, AppConfig, BrokerStatus, NeuralStatus, Stats } from "@/src/types";
 import { brTime, pct } from "@/src/utils/format";
-import { AgentsRobot } from "@/src/components/agents-robot";
+import { NeuralRobot } from "@/src/components/neural-robot";
 
 const MIN_VALIDATION_SAMPLES = 20;
 
@@ -34,9 +34,9 @@ export default function IAScreen() {
     refetchInterval: 15000,
   });
   const statsQ = useQuery({ queryKey: ["stats"], queryFn: () => apiGet<Stats>("/stats"), refetchInterval: 15000 });
-  const agentsQ = useQuery({
-    queryKey: ["agents"],
-    queryFn: () => apiGet<AgentsStatus>("/agents"),
+  const neuralScanQ = useQuery({
+    queryKey: ["neural-scan"],
+    queryFn: () => apiGet<NeuralScanStatus>("/neural/scan"),
     refetchInterval: 10000,
   });
 
@@ -49,7 +49,7 @@ export default function IAScreen() {
     onError: (e: Error) => toast.show(e.message, "error"),
   });
 
-  const models = neuralQ.data?.models ?? [];
+  const models = (neuralQ.data?.models ?? []).filter((model) => model.timeframe === "1m");
   const training = neuralQ.data?.training ?? false;
   const stats = statsQ.data;
   const cfg = configQ.data;
@@ -122,7 +122,7 @@ export default function IAScreen() {
           <View style={styles.eyebrowRow}>
             <View style={[styles.eyebrowDot, { backgroundColor: training ? colors.warning : systemOnline ? colors.success : colors.muted }]} />
             <Text style={styles.eyebrow}>AGON / INTELIGÊNCIA</Text>
-            <Text style={styles.headerMeta}>TIMEFRAME {cfg?.timeframe?.toUpperCase() ?? "--"}</Text>
+            <Text style={styles.headerMeta}>OPERAÇÃO AUTOMÁTICA 1M</Text>
           </View>
           <Text style={styles.title}>Central neural</Text>
           <Text style={styles.subtitle}>Análise de mercado, validação de modelos e qualidade dos sinais.</Text>
@@ -233,7 +233,7 @@ export default function IAScreen() {
             O modelo roda no Agon; a IQ Option recebe ordens, não scripts instalados por ativo. A execução também depende de horário, sinal válido e limites de risco.
           </Text>
           {configuredPairs.length ? configuredPairs.map((pair) => {
-            const model = models.find((item) => item.pair === pair && item.timeframe === cfg?.timeframe);
+            const model = models.find((item) => item.pair === pair);
             const selectiveAccuracy = model?.selective_accuracy ?? 0;
             const validationSamples = model?.selective_samples ?? 0;
             const validationPending = !!model && validationSamples < MIN_VALIDATION_SAMPLES;
@@ -257,7 +257,7 @@ export default function IAScreen() {
                   <Text style={styles.tiny}>
                     {model
                       ? `Modelo V${model.version ?? "?"} · ${model.timeframe} · ${validationPending ? `validação ${validationSamples}/${MIN_VALIDATION_SAMPLES} sinais` : `acerto filtrado ${pct(selectiveAccuracy, 1)}`} · confiança mín. ${pct(model.threshold ?? 0.55)}`
-                      : `Sem modelo para ${cfg?.timeframe ?? "timeframe atual"}`}
+                      : "Sem modelo de 1m"}
                   </Text>
                 </View>
                 <Badge label={status.label} kind={status.kind} />
@@ -313,36 +313,30 @@ export default function IAScreen() {
           })
         )}
 
-        <SectionTitle title="Agentes de monitoramento" />
-        <AgentsRobot />
+        <SectionTitle title="Sistema neural" />
+        <NeuralRobot />
         <Card style={{ marginTop: spacing.md }}>
-          <Text style={styles.agentNote} testID="agents-next-candle">
-            Entrada só nos primeiros {agentsQ.data?.entry_window_seconds ?? 12}s da vela, no horário da corretora
+          <Text style={styles.neuralNote} testID="neural-entry-policy">
+            A execução automática do Agon usa a estratégia original de retração de 30–70% no EURUSD-OTC; os modelos neurais exibidos acima são apenas análises separadas.
           </Text>
-          <Text style={styles.agentNote} testID="agents-scan-note">
-            {agentsQ.data?.scan?.note ?? "aguardando a primeira vela"}
-            {agentsQ.data?.scan?.best ? ` · melhor: ${agentsQ.data.scan.best}` : ""}
+          <Text style={styles.neuralNote} testID="neural-next-candle">
+            O Agon verifica a retração após o fechamento da vela de 1 minuto e envia a ordem nos primeiros {neuralScanQ.data?.entry_window_seconds ?? 12}s da próxima.
           </Text>
-          {(agentsQ.data?.agents ?? []).map((a) => (
-            <View key={a.id} style={styles.agentRow} testID={`agent-${a.id}`}>
-              <MaterialDesignIcons name="robot-outline" size={16} color={colors.brandPrimary} />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.agentName}>{a.nome}</Text>
-                <Text style={styles.agentDesc}>{a.descricao}</Text>
-              </View>
-            </View>
-          ))}
-          {(agentsQ.data?.scan?.pairs ?? []).slice(0, 6).map((p) => (
-            <View key={p.pair} style={styles.agentRow} testID={`agent-scan-${p.pair}`}>
-              <Text style={[styles.agentName, { width: 96 }]}>{p.pair}</Text>
+          <Text style={styles.neuralNote} testID="neural-scan-note">
+            {neuralScanQ.data?.scan?.note ?? "aguardando a primeira vela"}
+            {neuralScanQ.data?.scan?.best ? ` · melhor: ${neuralScanQ.data.scan.best}` : ""}
+          </Text>
+          {(neuralScanQ.data?.scan?.pairs ?? []).slice(0, 6).map((p) => (
+            <View key={p.pair} style={styles.neuralRow} testID={`neural-scan-${p.pair}`}>
+              <Text style={[styles.neuralName, { width: 96 }]}>{p.pair}</Text>
               <Text
                 style={[
-                  styles.agentDesc,
+                  styles.neuralDesc,
                   { flex: 1, color: p.direction ? (p.direction === "CALL" ? colors.success : colors.error) : colors.muted },
                 ]}
                 numberOfLines={2}
               >
-                {p.decisao}
+                {p.direction ? `${p.decisao} · ${pct(p.confidence)}` : p.decisao}
               </Text>
             </View>
           ))}
@@ -366,7 +360,7 @@ export default function IAScreen() {
           </View>
         </Card>
 
-        <SectionTitle title="Desempenho das entradas" />
+        <SectionTitle title="Histórico geral (até 200 operações)" />
         <Card>
           <View style={{ flexDirection: "row", gap: spacing.sm }}>
             <StatTile label="WIN RATE" value={pct(stats?.win_rate)} testID="ia-win-rate" />
@@ -374,10 +368,37 @@ export default function IAScreen() {
             <StatTile label="LOSSES" value={String(stats?.losses ?? 0)} valueColor={colors.error} />
           </View>
           <Text style={styles.tiny}>
-            {stats?.total ? `${stats.total} entradas liquidadas até agora` : "Nenhuma entrada liquidada ainda"}
+            Inclui operações anteriores e sinais sem origem identificada; não representa apenas o sistema neural atual.
           </Text>
         </Card>
-
+        <SectionTitle title="Desempenho do sistema neural" />
+        <Card>
+          <View style={{ flexDirection: "row", gap: spacing.sm }}>
+            <StatTile
+              label="ACERTO NEURAL"
+              value={pct(stats?.neural_performance?.win_rate)}
+              testID="ia-neural-win-rate"
+            />
+            <StatTile
+              label="WINS"
+              value={String(stats?.neural_performance?.wins ?? 0)}
+              valueColor={colors.success}
+            />
+            <StatTile
+              label="LOSSES"
+              value={String(stats?.neural_performance?.losses ?? 0)}
+              valueColor={colors.error}
+            />
+          </View>
+          <Text style={styles.tiny} testID="ia-neural-performance-samples">
+            {stats?.neural_performance?.samples
+              ? `${stats.neural_performance.samples} operação(ões) identificada(s) como SISTEMA NEURAL entre as 200 mais recentes.`
+              : "Ainda não há operações liquidadas identificadas como SISTEMA NEURAL nas 200 mais recentes."}
+          </Text>
+          <Text style={styles.disclaimer}>
+            Amostra pequena não prevê resultados futuros; wins maiores que losses não podem ser garantidos.
+          </Text>
+        </Card>
         <SectionTitle title="Como funciona" />
         <Card>
           <Text style={styles.body}>
@@ -408,8 +429,8 @@ export default function IAScreen() {
 }
 
 const useStyles = makeStyles((colors) => ({
-  agentNote: { color: colors.onSurfaceTertiary, fontSize: 12, lineHeight: 17, marginBottom: spacing.xs },
-  agentRow: {
+  neuralNote: { color: colors.onSurfaceTertiary, fontSize: 12, lineHeight: 17, marginBottom: spacing.xs },
+  neuralRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.sm,
@@ -417,8 +438,8 @@ const useStyles = makeStyles((colors) => ({
     borderTopWidth: 1,
     borderTopColor: colors.divider,
   },
-  agentName: { color: colors.onSurface, fontSize: 13, fontWeight: "700" },
-  agentDesc: { color: colors.muted, fontSize: 11, lineHeight: 15 },
+  neuralName: { color: colors.onSurface, fontSize: 13, fontWeight: "700" },
+  neuralDesc: { color: colors.muted, fontSize: 11, lineHeight: 15 },
   screen: { flex: 1, backgroundColor: colors.surface },
   pageHeader: { paddingBottom: spacing.sm },
   eyebrowRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.xs },

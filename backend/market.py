@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 
 import numpy as np
@@ -22,12 +23,51 @@ OTC_PAIRS = {
     f"{p}-OTC": f"{p}-OTC"
     for p in ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "EURJPY", "EURGBP"]
 }
-VALID_PAIRS = {**PAIRS, **OTC_PAIRS}
+CRYPTO_PAIRS = frozenset({"BTCUSD", "ETHUSD", "LTCUSD", "BCHUSD", "XRPUSD"})
+# Symbols supported by the broker binary options feed; live availability is
+# checked by the broker and varies by account/region.
+BROKER_PAIRS = dict(OTC_PAIRS)
+VALID_PAIRS = {**PAIRS, **BROKER_PAIRS}
+_STATIC_BROKER_PAIRS = set(BROKER_PAIRS)
+_dynamic_binary_pairs: set[str] = set()
+_BINARY_FX_PAIR = re.compile(r"^[A-Z]{6}(?:-OTC)?$")
 
 TIMEFRAMES = {"1m": ("1m", "7d"), "5m": ("5m", "30d"), "15m": ("15m", "60d")}
 TF_MINUTES = {"1m": 1, "5m": 5, "15m": 15}
 # how old the newest candle may be (in minutes) before data counts as stale
 FRESH_LIMIT_MIN = {"1m": 5, "5m": 15, "15m": 45}
+
+
+def register_binary_currency_pairs(pairs: list[str]) -> list[str]:
+    registered = []
+    for pair in pairs:
+        normalized = str(pair).replace(" ", "").upper()
+        if not _BINARY_FX_PAIR.fullmatch(normalized) or normalized in CRYPTO_PAIRS:
+            continue
+        registered.append(normalized)
+    discovered = set(registered)
+    for pair in _dynamic_binary_pairs - discovered:
+        if pair not in _STATIC_BROKER_PAIRS:
+            BROKER_PAIRS.pop(pair, None)
+            VALID_PAIRS.pop(pair, None)
+            if pair in PAIRS:
+                VALID_PAIRS[pair] = PAIRS[pair]
+    for pair in discovered:
+        BROKER_PAIRS[pair] = pair
+        VALID_PAIRS[pair] = pair
+    _dynamic_binary_pairs.clear()
+    _dynamic_binary_pairs.update(discovered)
+    return sorted(set(registered))
+
+
+def clear_binary_currency_pairs() -> None:
+    for pair in _dynamic_binary_pairs:
+        if pair not in _STATIC_BROKER_PAIRS:
+            BROKER_PAIRS.pop(pair, None)
+            VALID_PAIRS.pop(pair, None)
+            if pair in PAIRS:
+                VALID_PAIRS[pair] = PAIRS[pair]
+    _dynamic_binary_pairs.clear()
 
 FEATURES = [
     "rsi",
@@ -155,6 +195,140 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     out["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
     return out
+
+
+def candlestick_pattern_signal(df: pd.DataFrame) -> dict | None:
+    """Detect common confirmed reversal/continuation patterns on closed OHLC candles."""
+    if df is None or len(df) < 5:
+        return None
+
+    o, h, l, c = (df[name].astype(float).to_numpy() for name in ("Open", "High", "Low", "Close"))
+    body_high = np.maximum(o, c)
+    body_low = np.minimum(o, c)
+    body = np.abs(c - o)
+    span = h - l
+    if np.any(span[-5:] <= 0):
+        return None
+
+    downtrend = c[-4] > c[-2]
+    uptrend = c[-4] < c[-2]
+    bullish: set[str] = set()
+    bearish: set[str] = set()
+    prev, cur = -2, -1
+
+    if c[prev] < o[prev] and c[cur] > o[cur] and body_low[cur] <= body_low[prev] and body_high[cur] >= body_high[prev]:
+        bullish.add("Bullish Engulfing")
+    if c[prev] > o[prev] and c[cur] < o[cur] and body_low[cur] <= body_low[prev] and body_high[cur] >= body_high[prev]:
+        bearish.add("Bearish Engulfing")
+
+    lower_wick = body_low[cur] - l[cur]
+    upper_wick = h[cur] - body_high[cur]
+    hammer_shape = body[cur] <= span[cur] * 0.35 and lower_wick >= max(body[cur] * 2, span[cur] * 0.45) and upper_wick <= span[cur] * 0.25
+    inverted_shape = body[cur] <= span[cur] * 0.35 and upper_wick >= max(body[cur] * 2, span[cur] * 0.45) and lower_wick <= span[cur] * 0.25
+    if downtrend and hammer_shape:
+        bullish.add("Hammer")
+    if uptrend and hammer_shape:
+        bearish.add("Hanging Man")
+    if downtrend and inverted_shape:
+        bullish.add("Inverted Hammer")
+    if uptrend and inverted_shape:
+        bearish.add("Shooting Star")
+
+    midpoint_prev = (o[prev] + c[prev]) / 2
+    if c[prev] < o[prev] and c[cur] > o[cur] and o[cur] <= c[prev] + span[prev] * 0.15 and midpoint_prev <= c[cur] < o[prev]:
+        bullish.add("Piercing Line")
+    if c[prev] > o[prev] and c[cur] < o[cur] and o[cur] >= c[prev] - span[prev] * 0.15 and o[prev] < c[cur] <= midpoint_prev:
+        bearish.add("Dark Cloud Cover")
+
+    inside_body = body_high[cur] <= body_high[prev] and body_low[cur] >= body_low[prev]
+    if body[prev] >= span[prev] * 0.45 and inside_body:
+        if body[cur] <= span[cur] * 0.1:
+            if c[prev] < o[prev]:
+                bullish.add("Bullish Harami Cross")
+            elif c[prev] > o[prev]:
+                bearish.add("Bearish Harami Cross")
+        elif c[prev] < o[prev] and c[cur] > o[cur]:
+            bullish.add("Bullish Harami")
+        elif c[prev] > o[prev] and c[cur] < o[cur]:
+            bearish.add("Bearish Harami")
+
+    first, middle = -3, -2
+    first_mid = (o[first] + c[first]) / 2
+    middle_small = body[middle] <= body[first] * 0.4
+    if body[first] >= span[first] * 0.45 and middle_small:
+        if c[first] < o[first] and c[cur] > o[cur] and c[cur] >= first_mid:
+            bullish.add("Morning Star")
+        if c[first] > o[first] and c[cur] < o[cur] and c[cur] <= first_mid:
+            bearish.add("Evening Star")
+        if body[middle] <= span[middle] * 0.1:
+            if c[first] < o[first] and c[cur] > o[cur] and c[cur] >= first_mid:
+                bullish.add("Morning Doji Star")
+            if c[first] > o[first] and c[cur] < o[cur] and c[cur] <= first_mid:
+                bearish.add("Evening Doji Star")
+
+    three = (-3, -2, -1)
+    if all(c[i] > o[i] and body[i] >= span[i] * 0.4 for i in three) and c[-3] < c[-2] < c[-1] and o[-2] <= c[-3] and o[-1] <= c[-2]:
+        bullish.add("Three White Soldiers")
+    if all(c[i] < o[i] and body[i] >= span[i] * 0.4 for i in three) and c[-3] > c[-2] > c[-1] and o[-2] >= c[-3] and o[-1] >= c[-2]:
+        bearish.add("Three Black Crows")
+
+    avg_span = float(np.median(span[-5:-1]))
+    tolerance = max(avg_span * 0.12, abs(c[cur]) * 1e-6)
+    if c[-3] < o[-3] and c[-2] > o[-2] and c[-1] < o[-1] and abs(c[-3] - c[-1]) <= tolerance:
+        bullish.add("Stick Sandwich")
+    if c[-3] > o[-3] and c[-2] < o[-2] and c[-1] > o[-1] and abs(c[-3] - c[-1]) <= tolerance:
+        bearish.add("Bearish Stick Sandwich")
+    if c[prev] < o[prev] and c[cur] > o[cur] and abs(l[cur] - l[prev]) <= tolerance:
+        bullish.add("Tweezer Bottom")
+    if c[prev] < o[prev] and c[cur] < o[cur] and abs(c[cur] - c[prev]) <= tolerance and downtrend:
+        bullish.add("Matching Low")
+    if c[prev] > o[prev] and c[cur] < o[cur] and abs(h[cur] - h[prev]) <= tolerance:
+        bearish.add("Tweezer Top")
+    if c[prev] > o[prev] and c[cur] > o[cur] and abs(c[cur] - c[prev]) <= tolerance and uptrend:
+        bearish.add("Matching High")
+
+    if c[prev] < o[prev] and c[cur] > o[cur] and abs(c[cur] - c[prev]) <= tolerance:
+        bullish.add("Meeting Lines")
+    if c[prev] > o[prev] and c[cur] < o[cur] and abs(c[cur] - c[prev]) <= tolerance:
+        bearish.add("Meeting Lines")
+    if c[prev] < o[prev] and c[cur] > o[cur] and abs(o[cur] - o[prev]) <= tolerance:
+        bullish.add("Separating Lines")
+    if c[prev] > o[prev] and c[cur] < o[cur] and abs(o[cur] - o[prev]) <= tolerance:
+        bearish.add("Separating Lines")
+
+    mother = -3
+    is_inside = h[-2] < h[mother] and l[-2] > l[mother]
+    if is_inside and c[mother] < o[mother] and c[cur] > h[mother]:
+        bullish.add("Inside Up")
+    if is_inside and c[mother] > o[mother] and c[cur] < l[mother]:
+        bearish.add("Inside Down")
+    if h[cur] > h[prev] and l[cur] < l[prev]:
+        if c[cur] > o[cur]:
+            bullish.add("Outside Up")
+        elif c[cur] < o[cur]:
+            bearish.add("Outside Down")
+
+    if len(c) >= 4:
+        prior_three = (-4, -3, -2)
+        if all(c[i] < o[i] for i in prior_three) and c[cur] > o[cur] and body[cur] >= sum(body[i] for i in prior_three):
+            bullish.add("Bullish Three Line Strike")
+        if all(c[i] > o[i] for i in prior_three) and c[cur] < o[cur] and body[cur] >= sum(body[i] for i in prior_three):
+            bearish.add("Bearish Three Line Strike")
+
+    if len(c) >= 5:
+        a, b, d, e, f = range(-5, 0)
+        if c[a] > o[a] and all(c[i] < o[i] and h[i] <= h[a] and l[i] >= l[a] for i in (b, d, e)) and c[f] > h[a]:
+            bullish.add("Rising Three Methods")
+        if c[a] < o[a] and all(c[i] > o[i] and h[i] <= h[a] and l[i] >= l[a] for i in (b, d, e)) and c[f] < l[a]:
+            bearish.add("Falling Three Methods")
+
+    if bullish and bearish:
+        return None
+    if bullish:
+        return {"direction": "CALL", "patterns": sorted(bullish)}
+    if bearish:
+        return {"direction": "PUT", "patterns": sorted(bearish)}
+    return None
 
 
 def star_million_signal(df: pd.DataFrame) -> dict | None:

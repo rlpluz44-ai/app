@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 import { Text, View } from "react-native";
@@ -14,53 +14,41 @@ import Animated, {
 
 import { apiGet } from "@/src/api";
 import { makeStyles, radius, spacing, useTheme } from "@/src/theme";
-import type { AgentsStatus } from "@/src/types";
+import type { NeuralScanStatus } from "@/src/types";
 import { brTime, parseUtc } from "@/src/utils/format";
-
-const SHORT: Record<string, string> = {
-  retracao: "Retração",
-  tendencia: "Tendência",
-  momentum: "Momentum",
-  bandas: "Bandas",
-  pano_seta: "Pano+Seta",
-  neural: "Neural",
-  volatilidade: "Volatil.",
-};
 
 type Phase = "scanning" | "voting" | "found";
 
-/** Robô com os agentes trabalhando: radar girando enquanto rastreiam, votação na
- *  abertura da vela e destaque quando a oportunidade é encontrada e a entrada sai. */
-export function AgentsRobot() {
+/** Exibe o ciclo atual do scanner automático do Agon. */
+export function NeuralRobot() {
   const { colors } = useTheme();
   const styles = useStyles();
-  const agentsQ = useQuery({
-    queryKey: ["agents"],
-    queryFn: () => apiGet<AgentsStatus>("/agents"),
+  const neuralScanQ = useQuery({
+    queryKey: ["neural-scan"],
+    queryFn: () => apiGet<NeuralScanStatus>("/neural/scan"),
     refetchInterval: 5000,
   });
-  const data = agentsQ.data;
+  const data = neuralScanQ.data;
 
-  const [nowMs, setNowMs] = useState(Date.now());
+  const [nowMs, setNowMs] = useState(0);
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 250);
     return () => clearInterval(id);
   }, []);
 
   // relógio da corretora: horário recebido + tempo decorrido desde a resposta
-  const brokerTime = data ? data.broker_time + (nowMs - agentsQ.dataUpdatedAt) / 1000 : nowMs / 1000;
-  const tfSec = (parseInt(data?.timeframe ?? "5", 10) || 5) * 60;
+  const brokerTime = data
+    ? data.broker_time + (nowMs ? nowMs - neuralScanQ.dataUpdatedAt : 0) / 1000
+    : nowMs / 1000;
+  const tfSec = (parseInt(data?.timeframe ?? "1", 10) || 1) * 60;
   const intoCandle = brokerTime % tfSec;
   const nextIn = Math.ceil(tfSec - intoCandle);
   const windowSec = data?.entry_window_seconds ?? 12;
 
-  const bestPair = useMemo(
-    () => data?.scan.pairs.find((p) => p.pair === data.scan.best) ?? null,
-    [data?.scan],
-  );
+  const bestPair = data?.scan.pairs.find((p) => p.pair === data.scan.best) ?? null;
   const scanAgeS = data?.scan.at ? brokerTime - parseUtc(data.scan.at) / 1000 : Infinity;
   const phase: Phase =
-    bestPair && scanAgeS < 90 ? "found" : intoCandle < windowSec ? "voting" : "scanning";
+    bestPair && scanAgeS < 90 ? "found" : data && intoCandle < windowSec ? "voting" : "scanning";
 
   // animações
   const spin = useSharedValue(0);
@@ -87,9 +75,6 @@ export function AgentsRobot() {
     opacity: 1.4 - pulse.value,
   }));
 
-  // destaque sequencial dos agentes enquanto rastreiam
-  const agents = data?.agents ?? [];
-  const activeIdx = agents.length ? Math.floor(nowMs / (phase === "voting" ? 180 : 450)) % agents.length : -1;
   const accent = phase === "found" ? colors.success : colors.brandPrimary;
   const pairsCount = data?.scan.pairs.length || 0;
   const fmtClock = brTime(brokerTime * 1000, true);
@@ -99,17 +84,19 @@ export function AgentsRobot() {
     phase === "found"
       ? "Oportunidade encontrada!"
       : phase === "voting"
-        ? `Vela aberta — agentes votando${dots}`
-        : `Agentes rastreando ${pairsCount || "os"} pares${dots}`;
+        ? `Vela aberta — Agon analisando${dots}`
+        : `Agon analisando ${pairsCount ? "EURUSD-OTC" : "a próxima vela"}${dots}`;
   const subtitle =
     phase === "found" && bestPair
-      ? `ENTRADA ${bestPair.direction === "CALL" ? "COMPRA" : "VENDA"} · ${bestPair.pair}`
+      ? `${data?.scan.opened.length ?? 1} entrada(s) aberta(s) · ${bestPair.pair}${
+          (data?.scan.opened.length ?? 1) > 1 ? ` +${(data?.scan.opened.length ?? 1) - 1} pares` : ""
+        }`
       : phase === "voting"
-        ? "analisando a vela que acabou de fechar em todos os pares"
+        ? "verificando a retração de 30–70%"
         : data?.scan.note ?? "aguardando a primeira vela";
 
   return (
-    <View style={[styles.box, { borderColor: accent }]} testID="agents-robot">
+    <View style={[styles.box, { borderColor: accent }]} testID="neural-robot">
       <View style={styles.top}>
         <View style={styles.robotWrap}>
           <Animated.View style={[styles.halo, { backgroundColor: accent }, haloStyle]} />
@@ -121,7 +108,10 @@ export function AgentsRobot() {
           />
         </View>
         <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: phase === "found" ? colors.success : colors.onSurface }]} testID="agents-robot-title">
+          <Text
+            style={[styles.title, { color: phase === "found" ? colors.success : colors.onSurface }]}
+            testID="neural-robot-title"
+          >
             {title}
           </Text>
           <Text
@@ -133,7 +123,7 @@ export function AgentsRobot() {
               },
             ]}
             numberOfLines={2}
-            testID="agents-robot-subtitle"
+            testID="neural-robot-subtitle"
           >
             {subtitle}
           </Text>
@@ -141,27 +131,19 @@ export function AgentsRobot() {
       </View>
 
       <View style={styles.chips}>
-        {agents.map((a, i) => {
-          const vote = bestPair?.agentes?.find((v) => v.id === a.id)?.voto;
-          const agreed = phase === "found" && vote === bestPair?.direction;
-          const lit = phase === "found" ? agreed || (a.id === "volatilidade" && vote === "OK") : i === activeIdx;
-          return (
-            <View
-              key={a.id}
-              testID={`robot-agent-${a.id}`}
-              style={[
-                styles.chip,
-                {
-                  borderColor: lit ? accent : colors.border,
-                  backgroundColor: lit ? (phase === "found" ? colors.successSoft : colors.brandTertiary) : "transparent",
-                },
-              ]}
-            >
-              <View style={[styles.dot, { backgroundColor: lit ? accent : colors.muted }]} />
-              <Text style={[styles.chipText, { color: lit ? colors.onSurface : colors.muted }]}>{SHORT[a.id] ?? a.nome}</Text>
-            </View>
-          );
-        })}
+        <View
+          testID="robot-neural"
+          style={[
+            styles.chip,
+            {
+              borderColor: accent,
+              backgroundColor: phase === "found" ? colors.successSoft : colors.brandTertiary,
+            },
+          ]}
+        >
+          <View style={[styles.dot, { backgroundColor: accent }]} />
+          <Text style={[styles.chipText, { color: colors.onSurface }]}>AGON · RETRAÇÃO</Text>
+        </View>
       </View>
 
       <View style={styles.footer}>

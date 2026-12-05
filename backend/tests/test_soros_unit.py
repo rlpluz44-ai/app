@@ -1,6 +1,7 @@
 # NeuroTrade AI - Soros unit test (engine.next_amount / settle_trade) with mocked DB + market
 import asyncio
 import sys
+import time
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -9,13 +10,22 @@ import pytest
 
 sys.path.insert(0, "/app/backend")
 import engine  # noqa: E402
-from broker import BrokerError  # noqa: E402
+from broker import BrokerError, BrokerManager  # noqa: E402
 from models import DEFAULT_PAIRS, AppConfig, Trade, utcnow  # noqa: E402
 
 
 def test_default_pairs_include_the_current_eligible_pair():
-    assert "USDCAD" in AppConfig().pairs
-    assert "USDCAD" in DEFAULT_PAIRS
+    assert len(AppConfig().pairs) == 8
+    assert DEFAULT_PAIRS == [
+        "EURUSD",
+        "GBPUSD",
+        "USDJPY",
+        "AUDUSD",
+        "USDCAD",
+        "USDCHF",
+        "EURJPY",
+        "EURGBP",
+    ]
 
 
 def test_default_timeframe_is_1m_for_fast_entries():
@@ -26,12 +36,553 @@ def test_default_expiry_is_1m_for_fast_entries():
     assert AppConfig().expiry_minutes == 1
 
 
+def test_agon_entry_policy_uses_the_original_one_minute_retracement_strategy():
+    assert engine.NEURAL_ENTRY_TIMEFRAME == "1m"
+    assert engine.NEURAL_ENTRY_EXPIRY_MINUTES == 1
+    assert engine.agon.ATIVO_AGON == "EURUSD-OTC"
+    assert engine.agon.VALOR_AGON == 2
+
+
+def test_binary_pair_discovery_includes_only_binary_and_turbo_forex_pairs():
+    class FakeClient:
+        def get_all_open_time(self):
+            return {
+                "binary": {"EURUSD": {"open": True}, "BTCUSD": {"open": True}},
+                "turbo": {"USDJPY": {"open": False}, "EURGBP-OTC": {"open": True}},
+                "digital": {"AUDCAD": {"open": True}},
+            }
+
+    manager = BrokerManager()
+    manager.connected = True
+    manager.client = FakeClient()
+
+    pairs = asyncio.run(manager.discover_binary_currency_pairs())
+
+    assert pairs == ["EURGBP-OTC", "EURUSD", "USDJPY"]
+
+
+def test_buy_rejects_pair_known_to_be_closed_without_sending_order():
+    class FakeClient:
+        def buy(self, *args):
+            raise AssertionError("closed pair must not reach the broker order method")
+
+    manager = BrokerManager()
+    manager.connected = True
+    manager.client = FakeClient()
+    manager.binary_pair_status = {"EURUSD": False}
+    manager.binary_pair_status_updated_at = time.monotonic()
+
+    with pytest.raises(BrokerError, match="fechado ou suspenso"):
+        asyncio.run(manager.buy("EURUSD", "CALL", 2, 1))
+
+
+def test_closed_binary_pair_is_not_used_for_agon_entry(monkeypatch):
+    class FakeDB:
+        class Signals:
+            async def insert_one(self, signal):
+                raise AssertionError("closed pair must not create a signal")
+
+        signals = Signals()
+
+    cfg = AppConfig(auto_trade=True, schedule_enabled=False, pairs=["EURUSD-OTC"])
+
+    async def get_config():
+        return cfg
+
+    async def candles_must_not_be_requested(*args):
+        raise AssertionError("closed pair must not be analyzed")
+
+    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    monkeypatch.setattr(engine, "get_config", get_config)
+    monkeypatch.setattr(engine, "_closed_candles", candles_must_not_be_requested)
+    monkeypatch.setattr(engine.broker_manager, "connected", True)
+    monkeypatch.setattr(engine.broker_manager, "binary_pair_status", {"EURUSD-OTC": False})
+    monkeypatch.setattr(engine.broker_manager, "binary_pair_status_updated_at", time.monotonic())
+    monkeypatch.setattr(engine.broker_manager, "now", lambda: 1001)
+    previous_scan = engine.last_neural_scan.copy()
+
+    try:
+        asyncio.run(engine.scan_and_enter(1000))
+
+        assert engine.last_neural_scan["pairs"] == [
+            {
+                "pair": "EURUSD-OTC",
+                "direction": None,
+                "confidence": 0.0,
+                "decisao": "EURUSD-OTC fechado ou indisponível na IQ Option",
+                "indicators": {"estrategia": "retração confirmada de 30–70%"},
+            }
+        ]
+        assert engine.last_neural_scan["opened"] == []
+    finally:
+        engine.last_neural_scan.clear()
+        engine.last_neural_scan.update(previous_scan)
+
+
+def test_record_scan_updates_neural_status():
+    previous = engine.last_neural_scan.copy()
+    candle_at = datetime(2026, 12, 2, 21, 0, tzinfo=engine.timezone.utc)
+    reports = [{"pair": "EURUSD", "direction": None, "confidence": 0.0, "decisao": "sem sinal neural"}]
+
+    try:
+        engine.record_neural_scan(candle_at, reports, None, "sem entrada válida")
+
+        assert engine.last_neural_scan["candle_at"] == candle_at.isoformat()
+        assert engine.last_neural_scan["at"]
+        assert engine.last_neural_scan["pairs"] == reports
+        assert engine.last_neural_scan["best"] is None
+        assert engine.last_neural_scan["note"] == "sem entrada válida"
+    finally:
+        engine.last_neural_scan.clear()
+        engine.last_neural_scan.update(previous)
+
+
+def test_scan_and_enter_runs_original_retracement_and_fixed_entry(monkeypatch):
+    class Signals:
+        def __init__(self):
+            self.inserted = []
+
+        async def insert_one(self, signal):
+            self.inserted.append(signal)
+
+        async def update_one(self, *args, **kwargs):
+            return None
+
+    class FakeDB:
+        signals = Signals()
+
+    cfg = AppConfig(
+        auto_trade=True,
+        schedule_enabled=False,
+        pairs=["EURUSD"],
+        stake=20,
+        timeframe="5m",
+        expiry_minutes=5,
+    )
+    candles = pd.DataFrame(
+        [
+            {"Open": 1.0, "High": 1.11, "Low": 0.99, "Close": 1.1},
+            {"Open": 1.1, "High": 1.11, "Low": 1.04, "Close": 1.05},
+        ]
+    )
+    executions = []
+
+    async def get_config():
+        return cfg
+
+    async def closed_candles(pair, entry_cfg, open_ts):
+        assert pair == "EURUSD-OTC"
+        assert entry_cfg.timeframe == "1m"
+        assert entry_cfg.expiry_minutes == 1
+        assert entry_cfg.stake == 2
+        return candles
+
+    async def execute(entry_cfg, signal):
+        executions.append((entry_cfg, signal))
+        return True
+
+    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    monkeypatch.setattr(engine, "get_config", get_config)
+    monkeypatch.setattr(engine, "_closed_candles", closed_candles)
+    monkeypatch.setattr(engine, "execute_auto_signal", execute)
+    monkeypatch.setattr(engine.broker_manager, "connected", True)
+    monkeypatch.setattr(engine.broker_manager, "binary_pair_is_open", lambda pair: True)
+    monkeypatch.setattr(engine.broker_manager, "suspended_pairs", set())
+    monkeypatch.setattr(engine.broker_manager, "now", lambda: 1001)
+    previous_scan = engine.last_neural_scan.copy()
+
+    try:
+        asyncio.run(engine.scan_and_enter(1000))
+
+        assert len(FakeDB.signals.inserted) == 1
+        signal = FakeDB.signals.inserted[0]
+        assert signal["pair"] == "EURUSD-OTC"
+        assert signal["direction"] == "CALL"
+        assert signal["confidence"] == 0.65
+        assert signal["indicators"]["origem"] == "AGON · RETRAÇÃO"
+        assert executions[0][0].stake == 2
+        assert executions[0][0].daily_profit_target == 100
+        assert engine.last_neural_scan["opened"] == ["EURUSD-OTC"]
+    finally:
+        engine.last_neural_scan.clear()
+        engine.last_neural_scan.update(previous_scan)
+
+
+def test_original_retracement_rejects_pullbacks_outside_30_to_70_percent():
+    candles = [
+        {"open": 1.0, "high": 1.11, "low": 0.99, "close": 1.1},
+        {"open": 1.1, "high": 1.11, "low": 1.08, "close": 1.08},
+    ]
+
+    assert engine.agon.tem_retracao(candles) is None
+
+
+def test_legacy_neural_scanner_opens_best_approved_signal(monkeypatch):
+    class Signals:
+        def __init__(self):
+            self.inserted = []
+
+        async def insert_one(self, signal):
+            self.inserted.append(signal)
+
+        async def update_one(self, *args, **kwargs):
+            return None
+
+    class FakeDB:
+        signals = Signals()
+
+    cfg = AppConfig(
+        auto_trade=True,
+        schedule_enabled=False,
+        pairs=["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"],
+        timeframe="5m",
+        expiry_minutes=5,
+        min_confidence=0.61,
+        aggressive_mode=True,
+    )
+    df = pd.DataFrame({"Close": np.arange(60, dtype=float)})
+    predictions = {
+        "EURUSD": {
+            "direction": "CALL",
+            "confidence": 0.7,
+            "price": 1.0,
+            "indicators": {"score_neural": 0.75},
+        },
+        "GBPUSD": {
+            "direction": "PUT",
+            "confidence": 0.8,
+            "price": 1.2,
+            "indicators": {"score_neural": 0.85},
+        },
+        "USDJPY": {
+            "direction": "CALL",
+            "confidence": 0.77,
+            "price": 150.0,
+            "indicators": {"score_neural": 0.8},
+        },
+        "AUDUSD": {
+            "direction": "PUT",
+            "confidence": 0.65,
+            "price": 0.65,
+            "indicators": {"score_neural": 0.9},
+        },
+        "USDCAD": {
+            "direction": "CALL",
+            "confidence": 0.99,
+            "price": 1.4,
+            "indicators": {"score_neural": 0.7},
+        },
+    }
+    calls = []
+    executions = []
+
+    async def get_config():
+        return cfg
+
+    async def closed_candles(pair, config, open_ts):
+        assert config.timeframe == "1m"
+        assert config.expiry_minutes == 1
+        pair_df = df.copy()
+        pair_df.attrs["pair"] = pair
+        return pair_df
+
+    async def predict(pair, timeframe, *, df, min_conf, aggressive):
+        calls.append((pair, timeframe, min_conf, aggressive))
+        return predictions[pair]
+
+    async def execute(config, signal):
+        executions.append((config, signal))
+        return True
+
+    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    monkeypatch.setattr(engine, "get_config", get_config)
+    monkeypatch.setattr(engine, "_closed_candles", closed_candles)
+    pattern_directions = {
+        "EURUSD": "CALL",
+        "GBPUSD": "PUT",
+        "USDJPY": "CALL",
+        "AUDUSD": "PUT",
+        "USDCAD": "CALL",
+    }
+    monkeypatch.setattr(
+        engine.market,
+        "candlestick_pattern_signal",
+        lambda candles: {
+            "direction": pattern_directions[candles.attrs["pair"]],
+            "patterns": ["Engulfing"],
+        },
+    )
+    monkeypatch.setattr(
+        engine.neural,
+        "_load",
+        lambda pair, timeframe: {"selective_accuracy": 0.6, "selective_samples": 40},
+    )
+    monkeypatch.setattr(engine.neural, "predict", predict)
+    monkeypatch.setattr(engine, "execute_auto_signal", execute)
+    monkeypatch.setattr(engine.broker_manager, "now", lambda: 1002)
+    previous_scan = engine.last_neural_scan.copy()
+
+    try:
+        asyncio.run(engine._scan_neural_and_enter(1000))
+
+        expected_calls = [
+            ("EURUSD", "1m", 0.61, True),
+            ("GBPUSD", "1m", 0.61, True),
+            ("USDJPY", "1m", 0.61, True),
+            ("AUDUSD", "1m", 0.61, True),
+            ("USDCAD", "1m", 0.61, True),
+        ]
+        assert calls == expected_calls + expected_calls
+        assert [signal["pair"] for signal in FakeDB.signals.inserted] == ["AUDUSD"]
+        assert all(signal["indicators"]["origem"] == "SISTEMA NEURAL" for signal in FakeDB.signals.inserted)
+        assert all(signal["expires_at"] == signal["candle_at"] + timedelta(seconds=12) for signal in FakeDB.signals.inserted)
+        assert [signal["indicators"]["padrões_candlestick"] for signal in FakeDB.signals.inserted] == [
+            ["Engulfing"]
+        ]
+        assert all("agentes" not in signal["indicators"] for signal in FakeDB.signals.inserted)
+        assert all(config.timeframe == "1m" and config.expiry_minutes == 1 for config, _ in executions)
+        assert [signal["pair"] for _, signal in executions] == ["AUDUSD"]
+        assert engine.last_neural_scan["best"] == "AUDUSD"
+        assert engine.last_neural_scan["opened"] == ["AUDUSD"]
+    finally:
+        engine.last_neural_scan.clear()
+        engine.last_neural_scan.update(previous_scan)
+
+
+def test_scan_reports_neural_validation_block(monkeypatch):
+    class Signals:
+        async def insert_one(self, signal):
+            raise AssertionError("an unvalidated signal must not be inserted")
+
+    class FakeDB:
+        signals = Signals()
+
+    cfg = AppConfig(auto_trade=True, schedule_enabled=False, pairs=["EURUSD"])
+    df = pd.DataFrame({"Close": np.arange(60, dtype=float)})
+
+    async def get_config():
+        return cfg
+
+    async def closed_candles(pair, config, open_ts):
+        return df
+
+    monkeypatch.setattr(
+        engine.market,
+        "candlestick_pattern_signal",
+        lambda _: {"direction": "CALL", "patterns": ["Hammer"]},
+    )
+    async def predict(*args, **kwargs):
+        raise AssertionError("an unvalidated model must not be asked to generate an order")
+
+    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    monkeypatch.setattr(engine, "get_config", get_config)
+    monkeypatch.setattr(engine, "_closed_candles", closed_candles)
+    monkeypatch.setattr(engine.neural, "_load", lambda pair, timeframe: {
+        "selective_accuracy": 0.52,
+        "selective_samples": 51,
+    })
+    monkeypatch.setattr(engine.neural, "predict", predict)
+    monkeypatch.setattr(engine.broker_manager, "now", lambda: 1002)
+    previous_scan = engine.last_neural_scan.copy()
+
+    try:
+        asyncio.run(engine._scan_neural_and_enter(1000))
+
+        assert "52.0%" in engine.last_neural_scan["pairs"][0]["decisao"]
+        assert "51 amostras" in engine.last_neural_scan["pairs"][0]["decisao"]
+        assert "mínimo 56%" in engine.last_neural_scan["pairs"][0]["decisao"]
+        assert engine.last_neural_scan["opened"] == []
+    finally:
+        engine.last_neural_scan.clear()
+        engine.last_neural_scan.update(previous_scan)
+
+
+def test_scan_waits_for_confirmed_candlestick_pattern(monkeypatch):
+    class Signals:
+        async def insert_one(self, signal):
+            raise AssertionError("no pattern should not create a signal")
+
+    class FakeDB:
+        signals = Signals()
+
+    async def get_config():
+        return AppConfig(auto_trade=True, schedule_enabled=False, pairs=["EURUSD"])
+
+    async def closed_candles(pair, config, open_ts):
+        return pd.DataFrame({"Close": np.arange(60, dtype=float)})
+
+    def model_should_not_load(*args):
+        raise AssertionError("pattern filter must run before model prediction")
+
+    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    monkeypatch.setattr(engine, "get_config", get_config)
+    monkeypatch.setattr(engine, "_closed_candles", closed_candles)
+    monkeypatch.setattr(engine.market, "candlestick_pattern_signal", lambda _: None)
+    monkeypatch.setattr(engine.neural, "_load", model_should_not_load)
+    monkeypatch.setattr(engine.broker_manager, "now", lambda: 1001)
+    previous_scan = engine.last_neural_scan.copy()
+
+    try:
+        asyncio.run(engine._scan_neural_and_enter(1000))
+
+        assert engine.last_neural_scan["pairs"][0]["decisao"] == (
+            "aguardando padrão candlestick confirmado na vela de 1m"
+        )
+        assert engine.last_neural_scan["opened"] == []
+    finally:
+        engine.last_neural_scan.clear()
+        engine.last_neural_scan.update(previous_scan)
+
+
+def test_scan_cancels_pre_signal_when_closed_candle_pattern_changes(monkeypatch):
+    class Signals:
+        async def insert_one(self, signal):
+            raise AssertionError("an unconfirmed pre-signal must not create an order")
+
+    class FakeDB:
+        signals = Signals()
+
+    pair_df = pd.DataFrame({"Close": np.arange(60, dtype=float)})
+
+    async def get_config():
+        return AppConfig(auto_trade=True, schedule_enabled=False, pairs=["EURUSD"])
+
+    async def closed_candles(pair, config, open_ts):
+        return pair_df
+
+    async def predict(*args, **kwargs):
+        raise AssertionError("direction changed; no neural recheck or order should run")
+
+    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    monkeypatch.setattr(engine, "get_config", get_config)
+    monkeypatch.setattr(engine, "_closed_candles", closed_candles)
+    monkeypatch.setattr(engine.market, "candlestick_pattern_signal", lambda _: {
+        "direction": "PUT",
+        "patterns": ["Shooting Star"],
+    })
+    monkeypatch.setattr(engine.neural, "predict", predict)
+    monkeypatch.setattr(engine.broker_manager, "now", lambda: 1001)
+    engine._prepared_scans[1000] = {
+        "note": "pré-análise concluída",
+        "reports": [
+            {
+                "pair": "EURUSD",
+                "direction": "CALL",
+                "confidence": 0.8,
+                "price": 1.0,
+                "indicators": {"score_neural": 0.8},
+                "decisao": "pré-sinal Engulfing",
+            }
+        ],
+    }
+    previous_scan = engine.last_neural_scan.copy()
+
+    try:
+        asyncio.run(engine._scan_neural_and_enter(1000))
+
+        assert engine.last_neural_scan["opened"] == []
+        assert engine.last_neural_scan["pairs"][0]["direction"] is None
+        assert "não confirmado" in engine.last_neural_scan["pairs"][0]["decisao"]
+    finally:
+        engine._prepared_scans.pop(1000, None)
+        engine.last_neural_scan.clear()
+        engine.last_neural_scan.update(previous_scan)
+
+
+def test_auto_signal_records_broker_rejection(monkeypatch):
+    class Signals:
+        def __init__(self):
+            self.update = None
+
+        async def update_one(self, query, update):
+            self.update = (query, update)
+
+    class FakeDB:
+        signals = Signals()
+
+    async def allow_risk(cfg, amount):
+        return True, ""
+
+    async def reject_order(*args, **kwargs):
+        raise BrokerError("Ativo indisponível")
+
+    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    monkeypatch.setattr(engine, "risk_ok", allow_risk)
+    monkeypatch.setattr(engine, "open_trade", reject_order)
+
+    signal = {"signal_id": "signal-rejected", "pair": "EURUSD", "direction": "CALL"}
+    result = asyncio.run(engine.execute_auto_signal(AppConfig(auto_trade=True), signal))
+
+    assert result is False
+    assert signal["error"] == "Ativo indisponível"
+    assert FakeDB.signals.update == (
+        {"signal_id": "signal-rejected"},
+        {"$set": {"status": "failed", "error": "Ativo indisponível"}},
+    )
+
+
+def test_broker_candles_paginates_requests_over_1000():
+    class FakeClient:
+        def __init__(self):
+            self.requested_counts = []
+
+        def get_candles(self, pair, size, count, end_time):
+            self.requested_counts.append(count)
+            last_open = int(end_time // size) * size
+            return [
+                {
+                    "from": last_open - index * size,
+                    "open": 1.0,
+                    "max": 1.1,
+                    "min": 0.9,
+                    "close": 1.0,
+                }
+                for index in range(count)
+            ]
+
+    manager = BrokerManager()
+    manager.connected = True
+    manager.client = FakeClient()
+
+    candles = asyncio.run(manager.candles("EURUSD", count=2100, size=60, include_forming=True))
+
+    assert manager.client.requested_counts == [1000, 1000, 100]
+    assert len(candles) == 2100
+
+
 def test_trade_query_ignores_all_status_and_broker_filters():
     import server
 
     assert server.trade_query(status="all", broker="all") == {}
     assert server.trade_query(status="open", broker="all") == {"status": "open"}
     assert server.trade_query(status="all", broker="iqoption") == {"broker": "iqoption"}
+
+
+def test_neural_trade_performance_excludes_legacy_and_pending_trades():
+    import server
+
+    trades = [
+        {"signal_id": "neural-win", "status": "won"},
+        {"signal_id": "neural-loss", "status": "lost"},
+        {"signal_id": "neural-draw", "status": "draw"},
+        {"signal_id": "legacy-win", "status": "won"},
+        {"signal_id": "neural-open", "status": "open"},
+    ]
+    signals = [
+        {"signal_id": "neural-win", "indicators": {"origem": "SISTEMA NEURAL"}},
+        {"signal_id": "neural-loss", "indicators": {"origem": "SISTEMA NEURAL"}},
+        {"signal_id": "neural-draw", "indicators": {"origem": "SISTEMA NEURAL"}},
+        {"signal_id": "legacy-win", "indicators": {"origem": "AGENTES"}},
+        {"signal_id": "neural-open", "indicators": {"origem": "SISTEMA NEURAL"}},
+    ]
+
+    assert server.neural_trade_performance(trades, signals) == {
+        "wins": 1,
+        "losses": 1,
+        "draws": 1,
+        "samples": 3,
+        "win_rate": 0.5,
+    }
 
 
 def test_weekend_schedule_requires_connected_otc_and_respects_hours():
@@ -42,23 +593,59 @@ def test_weekend_schedule_requires_connected_otc_and_respects_hours():
     )
 
     assert not engine.schedule_ok(cfg, now=sunday_noon)
-    assert engine.schedule_ok(cfg, allow_weekend_otc=True, now=sunday_noon)
+    assert engine.schedule_ok(cfg, allow_weekend_broker_pairs=True, now=sunday_noon)
 
     sunday_night = engine.datetime(2026, 11, 15, 23, 30, tzinfo=engine.BRT)
-    assert engine.schedule_ok(cfg, allow_weekend_otc=True, now=sunday_night)
+    assert engine.schedule_ok(cfg, allow_weekend_broker_pairs=True, now=sunday_night)
 
     monday_night = engine.datetime(2026, 11, 16, 23, 30, tzinfo=engine.BRT)
-    assert not engine.schedule_ok(cfg, allow_weekend_otc=True, now=monday_night)
+    assert not engine.schedule_ok(cfg, allow_weekend_broker_pairs=True, now=monday_night)
 
 
-def test_weekend_session_only_includes_otc_pairs():
+def test_weekend_session_includes_broker_otc_pairs():
     pairs = ["EURUSD", "EURUSD-OTC", "GBPUSD-OTC"]
 
-    assert engine.pairs_for_session(pairs, weekend=True) == ["EURUSD-OTC", "GBPUSD-OTC"]
+    assert engine.pairs_for_session(pairs, weekend=True) == pairs
     assert engine.pairs_for_session(pairs, weekend=False) == pairs
 
 
-def test_tick_weekend_executes_only_pending_otc_signals(monkeypatch):
+def test_session_limits_analysis_to_nine_unique_pairs():
+    pairs = [f"PAIR{index}" for index in range(14)]
+
+    selected = engine.pairs_for_session(pairs, weekend=False)
+
+    assert selected == pairs[:9]
+    assert engine.pairs_for_session(pairs[:4] + pairs, weekend=False) == pairs[:9]
+
+
+def test_candle_loop_starts_agon_scan_at_candle_open(monkeypatch):
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    async def prepare_next_candle(open_ts):
+        prepared.append(open_ts)
+
+    async def scan_and_enter(open_ts):
+        assert open_ts == 60
+        raise asyncio.CancelledError
+
+    sleeps = []
+    prepared = []
+    monkeypatch.setattr(engine, "candle_size_seconds", lambda timeframe: 60)
+    monkeypatch.setattr(engine.broker_manager, "now", lambda: 10)
+    monkeypatch.setattr(engine.asyncio, "sleep", sleep)
+    monkeypatch.setattr(engine, "prepare_next_candle", prepare_next_candle)
+    monkeypatch.setattr(engine, "scan_and_enter", scan_and_enter)
+    monkeypatch.setattr(engine, "_last_scanned_open", 0)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(engine.candle_loop())
+
+    assert sleeps == [50]
+    assert prepared == []
+
+
+def test_tick_does_not_execute_pending_signals_outside_agon_scanner(monkeypatch):
     class Cursor:
         def __init__(self, rows):
             self.rows = rows
@@ -112,7 +699,7 @@ def test_tick_weekend_executes_only_pending_otc_signals(monkeypatch):
 
     asyncio.run(engine.tick())
 
-    assert [signal["pair"] for signal in executed] == ["EURUSD-OTC"]
+    assert executed == []
 
 
 def test_get_config_migrates_legacy_default_pairs(monkeypatch):
@@ -121,6 +708,7 @@ def test_get_config_migrates_legacy_default_pairs(monkeypatch):
             self.doc = {
                 "_id": "app",
                 "pairs": ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD"],
+                "min_confidence": 0.7,
             }
             self.saved = None
 
@@ -141,6 +729,8 @@ def test_get_config_migrates_legacy_default_pairs(monkeypatch):
 
     assert cfg.pairs == DEFAULT_PAIRS
     assert fake_db.config.saved["pairs"] == DEFAULT_PAIRS
+    assert cfg.min_confidence == 0.7
+    assert fake_db.config.saved["min_confidence"] == 0.7
 
 
 class FakeColl:
@@ -148,8 +738,21 @@ class FakeColl:
         return None
 
 
+class FakeStateColl:
+    def __init__(self):
+        self.documents = {}
+
+    async def find_one(self, query):
+        return self.documents.get(query["_id"])
+
+    async def update_one(self, query, update, upsert=False):
+        self.documents[query["_id"]] = update["$set"]
+
+
 class FakeDB:
-    trades = FakeColl()
+    def __init__(self):
+        self.trades = FakeColl()
+        self.state = FakeStateColl()
 
 
 def _trade(amount, direction, soros_level, entry=1.0):
@@ -160,7 +763,8 @@ def _trade(amount, direction, soros_level, entry=1.0):
 
 
 def test_soros_cycle(monkeypatch):
-    monkeypatch.setattr(engine.dbx, "db", FakeDB())
+    fake_db = FakeDB()
+    monkeypatch.setattr(engine.dbx, "db", fake_db)
     price = {"p": 1.1}
 
     async def fake_candles(pair, tf):
@@ -182,6 +786,7 @@ def test_soros_cycle(monkeypatch):
     assert engine.next_amount(cfg, "EURUSD") == 18.5
     asyncio.run(engine.settle_trade(_trade(18.5, "PUT", 1), cfg))
     assert engine.next_amount(cfg, "EURUSD") == 10
+    assert "loss_confirmation" not in fake_db.state.documents
     # disabled -> always base
     cfg.soros_enabled = False
     assert engine.next_amount(cfg, "EURUSD") == 10
@@ -259,6 +864,49 @@ def test_auto_signal_executes_and_updates_signal(monkeypatch):
             }
         },
     )
+
+
+def test_broker_connect_enables_automatic_entries(monkeypatch):
+    import server
+
+    cfg = AppConfig(auto_trade=False, account_mode="PRACTICE")
+    saved = {}
+    test_password = "not-a-real-password"
+
+    async def connect(email, password, mode):
+        assert email == "trader@example.com"
+        assert password == test_password
+        assert mode == "PRACTICE"
+        return 250.0
+
+    async def get_config():
+        return cfg
+
+    async def save_config(updated_cfg):
+        saved["config"] = updated_cfg.model_copy(deep=True)
+        return updated_cfg
+
+    async def discover_pairs():
+        return []
+
+    monkeypatch.setattr(server.broker_manager, "connect", connect)
+    monkeypatch.setattr(server.broker_manager, "discover_binary_currency_pairs", discover_pairs)
+    monkeypatch.setattr(server.engine, "get_config", get_config)
+    monkeypatch.setattr(server.engine, "save_config", save_config)
+
+    result = asyncio.run(
+        server.broker_connect(
+            server.BrokerConnect(
+                email="trader@example.com",
+                password=test_password,
+                mode="PRACTICE",
+            )
+        )
+    )
+
+    assert result["connected"] is True
+    assert result["mode"] == "PRACTICE"
+    assert saved["config"].auto_trade is True
 
 
 def test_regular_unavailable_pair_falls_back_to_otc(monkeypatch):
@@ -475,6 +1123,58 @@ def test_neural_ensemble_agreement_rejects_model_divergence():
     assert dispersion < 0.14
 
 
+def test_neural_ensemble_agreement_uses_fitted_estimators():
+    class Estimator:
+        def __init__(self, probability):
+            self.probability = probability
+
+        def predict_proba(self, row):
+            return np.array([[1 - self.probability, self.probability]])
+
+    class UnfittedEstimator:
+        def predict_proba(self, row):
+            raise ValueError("estimator is not fitted")
+
+    class VotingModel:
+        estimators = [UnfittedEstimator()]
+        estimators_ = [Estimator(0.8), Estimator(0.78), Estimator(0.76)]
+
+    agreement, dispersion = engine.neural.ensemble_agreement(VotingModel(), np.array([[1.0]]))
+
+    assert agreement == 1.0
+    assert dispersion < 0.14
+
+
+def test_aggressive_neural_prediction_accepts_two_of_three_estimators(monkeypatch):
+    class Model:
+        def predict_proba(self, row):
+            return np.array([[0.2, 0.8]])
+
+    bundle = {"model": Model(), "selective_accuracy": 0.6, "threshold": 0.55}
+    snapshot = {
+        "features": {feature: 0.0 for feature in engine.market.FEATURES},
+        "fresh": True,
+        "candle_at": utcnow(),
+        "price": 1.0,
+        "indicators": {},
+    }
+    monkeypatch.setattr(engine.neural, "_load", lambda pair, timeframe: bundle)
+    monkeypatch.setattr(engine.market, "latest_snapshot", lambda df, timeframe: snapshot)
+    monkeypatch.setattr(engine.neural, "ensemble_agreement", lambda model, row: (2 / 3, 0.1))
+    monkeypatch.setattr(engine.neural, "_confluence", lambda direction, features: (4, False))
+    monkeypatch.setattr(engine.neural, "neural_quality_score", lambda *args: 0.9)
+    monkeypatch.setattr(
+        engine.neural, "regime_min_confidence", lambda features, base, aggressive: ("TENDENCIA", 0.55)
+    )
+    monkeypatch.setattr(engine.neural, "_higher_tf_trend", lambda df: None)
+
+    prediction = asyncio.run(
+        engine.neural.predict("TEST", "1m", df=object(), min_conf=0.5, aggressive=True)
+    )
+
+    assert prediction["direction"] == "CALL"
+
+
 def test_macd_must_confirm_training_calibration_signal():
     features = pd.DataFrame(
         {
@@ -491,7 +1191,7 @@ def test_macd_must_confirm_training_calibration_signal():
     assert mask.tolist() == [True, False, False]
 
 
-def test_tick_records_and_executes_only_best_candidate(monkeypatch):
+def test_tick_does_not_create_neural_entries(monkeypatch):
     class EmptyCursor:
         async def to_list(self, limit):
             return []
@@ -558,10 +1258,8 @@ def test_tick_records_and_executes_only_best_candidate(monkeypatch):
 
     asyncio.run(engine.tick())
 
-    assert len(fake_db.signals.inserted) == 1
-    assert fake_db.signals.inserted[0]["pair"] == "GBPUSD"
-    assert len(executed) == 1
-    assert executed[0]["pair"] == "GBPUSD"
+    assert fake_db.signals.inserted == []
+    assert executed == []
 
 
 def test_maybe_autotrain_starts_training_when_model_is_stale(monkeypatch, tmp_path):
@@ -569,7 +1267,7 @@ def test_maybe_autotrain_starts_training_when_model_is_stale(monkeypatch, tmp_pa
         async def to_list(self, limit):
             return [
                 {
-                    "key": "EURUSD_5m",
+                    "key": "EURUSD_1m",
                     "version": engine.neural.MODEL_VERSION,
                     "horizon": engine.horizon_for(cfg),
                     "trained_at": utcnow() - timedelta(days=2),
@@ -597,8 +1295,8 @@ def test_maybe_autotrain_starts_training_when_model_is_stale(monkeypatch, tmp_pa
     monkeypatch.setattr(engine, "get_config", get_config)
     monkeypatch.setattr(engine, "start_training", start_training)
     monkeypatch.setattr(engine.neural, "MODELS_DIR", tmp_path)
-    (tmp_path / f"EURUSD_5m_v{engine.neural.MODEL_VERSION}.joblib").touch()
+    (tmp_path / f"EURUSD_1m_v{engine.neural.MODEL_VERSION}.joblib").touch()
 
     asyncio.run(engine.maybe_autotrain())
 
-    assert started == [(["EURUSD"], "5m")]
+    assert started == [(["EURUSD"], "1m")]

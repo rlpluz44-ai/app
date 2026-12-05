@@ -41,17 +41,26 @@ class BaseDocument(BaseModel):
         return cls(**doc)
 
 
-DEFAULT_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"]
+DEFAULT_PAIRS = [
+    "EURUSD",
+    "GBPUSD",
+    "USDJPY",
+    "AUDUSD",
+    "USDCAD",
+    "USDCHF",
+    "EURJPY",
+    "EURGBP",
+]
 
 
 class AppConfig(BaseDocument):
     auto_trade: bool = True
     bankroll: float = 200.0
-    stake: float = 10.0
+    stake: float = 2.0
     payout: float = 0.85
     max_daily_loss: float = 40.0
     expiry_minutes: int = 1
-    min_confidence: float = 0.62
+    min_confidence: float = 0.65
     aggressive_mode: bool = False
     pairs: list[str] = Field(default_factory=lambda: list(DEFAULT_PAIRS))
     timeframe: str = "1m"

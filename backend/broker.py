@@ -1,7 +1,10 @@
 import asyncio
 import logging
+import re
 import time
 from collections import deque
+
+from market import CRYPTO_PAIRS
 
 
 logger = logging.getLogger(__name__)
@@ -25,6 +28,9 @@ class BrokerManager:
         self.connected = False
         self.last_error: str | None = None
         self.suspended_pairs: set[str] = set()
+        self.binary_currency_pairs: set[str] = set()
+        self.binary_pair_status: dict[str, bool] = {}
+        self.binary_pair_status_updated_at = 0.0
         self.auto_reconnect = False
         self.lock = asyncio.Lock()
         self._offsets: deque = deque(maxlen=20)
@@ -85,6 +91,9 @@ class BrokerManager:
             self.connected = True
             self.auto_reconnect = True
             self.suspended_pairs.clear()
+            self.binary_currency_pairs.clear()
+            self.binary_pair_status.clear()
+            self.binary_pair_status_updated_at = 0.0
             self.last_error = None
             await self._persist_credentials()
             return float(await asyncio.to_thread(client.get_balance))
@@ -101,7 +110,12 @@ class BrokerManager:
             self._password = None
             self.connected = False
             self.suspended_pairs.clear()
+            self.binary_pair_status.clear()
+            self.binary_currency_pairs.clear()
             self.auto_reconnect = False
+            import market
+
+            market.clear_binary_currency_pairs()
             if clear_credentials:
                 await self._clear_credentials()
 
@@ -147,6 +161,12 @@ class BrokerManager:
             return False
         try:
             await self.connect(email, password, mode)
+            try:
+                import market
+
+                market.register_binary_currency_pairs(await self.discover_binary_currency_pairs())
+            except BrokerError as exc:
+                logger.warning("não foi possível restaurar os pares binários: %s", exc)
             return True
         except BrokerError as exc:
             self.last_error = str(exc)
@@ -168,6 +188,7 @@ class BrokerManager:
             restored = await self.restore_credentials()
             if not restored:
                 return False
+            return True
         try:
             await self.connect(self.email or "", self._password or "", self.mode)
             return True
@@ -206,9 +227,61 @@ class BrokerManager:
                     if any(states):
                         available.add(pair)
                         self.suspended_pairs.discard(pair)
+                        self.binary_pair_status[pair] = True
                     else:
                         self.suspended_pairs.add(pair)
+                        self.binary_pair_status[pair] = False
+            self.binary_pair_status_updated_at = time.monotonic()
             return available
+
+    async def discover_binary_currency_pairs(self) -> list[str]:
+        if not self.connected or not self.client:
+            raise BrokerError("Conecte a IQ Option para consultar os pares binários")
+        async with self.lock:
+            try:
+                open_time = await asyncio.wait_for(
+                    asyncio.to_thread(self.client.get_all_open_time), timeout=30
+                )
+            except Exception as exc:
+                raise BrokerError(f"Não foi possível consultar os pares binários: {exc}") from exc
+
+        pair_pattern = re.compile(r"^[A-Z]{6}(?:-OTC)?$")
+        pairs = set()
+        status: dict[str, bool] = {}
+        if isinstance(open_time, dict):
+            for market_type in ("binary", "turbo"):
+                assets = open_time.get(market_type)
+                if not isinstance(assets, dict):
+                    continue
+                for name, details in assets.items():
+                    normalized = str(name).replace(" ", "").upper()
+                    if not pair_pattern.fullmatch(normalized) or normalized in CRYPTO_PAIRS:
+                        continue
+                    is_open = isinstance(details, dict) and details.get("open") is True
+                    status[normalized] = status.get(normalized, False) or is_open
+                    pairs.add(normalized)
+
+        if not pairs:
+            raise BrokerError("A IQ Option não retornou pares de moedas binários")
+        self.binary_currency_pairs = pairs
+        self.binary_pair_status = status
+        self.binary_pair_status_updated_at = time.monotonic()
+        self.suspended_pairs.difference_update(pair for pair, is_open in status.items() if is_open)
+        self.suspended_pairs.update(pair for pair, is_open in status.items() if not is_open)
+        return sorted(pairs)
+
+    def binary_pair_is_open(self, pair: str, max_age_seconds: float = 90) -> bool:
+        if time.monotonic() - self.binary_pair_status_updated_at > max_age_seconds:
+            return False
+        if pair in self.binary_pair_status:
+            return self.binary_pair_status[pair]
+        regular_pair = pair.removesuffix("-OTC")
+        if regular_pair in self.binary_pair_status:
+            return self.binary_pair_status[regular_pair]
+        otc_pair = f"{pair}-OTC"
+        if otc_pair in self.binary_pair_status:
+            return self.binary_pair_status[otc_pair]
+        return False
 
     async def balance(self) -> float:
         if not self.connected or not self.client:
@@ -222,6 +295,15 @@ class BrokerManager:
     async def buy(self, pair: str, direction: str, amount: float, expiry_minutes: int) -> str:
         if not self.connected or not self.client:
             raise BrokerError("Corretora não conectada")
+        if pair in self.binary_pair_status and (
+            time.monotonic() - self.binary_pair_status_updated_at > 90
+        ):
+            await self.refresh_available_pairs([pair])
+        if pair in self.binary_pair_status and not self.binary_pair_is_open(pair):
+            message = f"Ativo {pair} fechado ou suspenso pela corretora; entrada não enviada"
+            self.suspended_pairs.add(pair)
+            self.last_error = message
+            raise BrokerError(message)
         if pair in self.suspended_pairs:
             message = f"Ativo {pair} suspenso pela corretora; entrada não enviada"
             self.last_error = message
@@ -297,15 +379,37 @@ class BrokerManager:
 
         if not self.connected or not self.client:
             raise BrokerError("Corretora não conectada")
+        candles_by_timestamp = {}
+        end_time = _time.time()
         async with self.lock:
-            raw = await asyncio.wait_for(
-                asyncio.to_thread(self.client.get_candles, pair, size, count, _time.time()),
-                timeout=90,
-            )
-        if not raw:
+            while len(candles_by_timestamp) < count:
+                page_size = min(1000, count - len(candles_by_timestamp))
+                page = await asyncio.wait_for(
+                    asyncio.to_thread(self.client.get_candles, pair, size, page_size, end_time),
+                    timeout=90,
+                )
+                if not page:
+                    break
+                valid_timestamps = []
+                for candle in page:
+                    try:
+                        timestamp = float(candle["from"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    candles_by_timestamp[timestamp] = candle
+                    valid_timestamps.append(timestamp)
+                if not valid_timestamps:
+                    break
+                oldest = min(valid_timestamps)
+                if oldest >= end_time:
+                    break
+                end_time = oldest - 1
+                if len(page) < page_size:
+                    break
+        if not candles_by_timestamp:
             raise BrokerError(f"Sem candles da corretora para {pair}")
         rows = []
-        for c in raw:
+        for c in candles_by_timestamp.values():
             try:
                 rows.append(
                     {

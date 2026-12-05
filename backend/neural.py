@@ -208,7 +208,9 @@ def required_confluence_votes(aggressive: bool = False) -> int:
 
 def ensemble_agreement(model, row: np.ndarray) -> tuple[float, float]:
     """Retorna acordo direcional e desvio das probabilidades dos modelos internos."""
-    estimators = getattr(model, "estimators", None)
+    estimators = getattr(model, "estimators_", None)
+    if estimators is None:
+        estimators = getattr(model, "estimators", None)
     if not estimators:
         return 1.0, 0.0
     try:
@@ -303,13 +305,17 @@ async def predict(pair: str, timeframe: str, df=None, min_conf: float = 0.6, agg
     if not snap or not snap["fresh"]:
         return None
     candle_at = snap["candle_at"]
+    cache_stamp = (
+        candle_at,
+        tuple(round(snap["features"][feature], 10) for feature in market.FEATURES),
+    )
     cache_key = (pair, timeframe, min_conf, aggressive)
     cached = _prediction_cache.get(cache_key)
-    if cached is not None and cached[0] == candle_at:
+    if cached is not None and cached[0] == cache_stamp:
         return cached[1]
 
     def cache_result(result):
-        _prediction_cache[cache_key] = (candle_at, result)
+        _prediction_cache[cache_key] = (cache_stamp, result)
         return result
 
     try:
@@ -323,7 +329,7 @@ async def predict(pair: str, timeframe: str, df=None, min_conf: float = 0.6, agg
     direction = "CALL" if p_up >= 0.5 else "PUT"
     confidence = max(p_up, 1 - p_up)
     agreement, dispersion = ensemble_agreement(bundle["model"], row)
-    minimum_agreement = 0.67 if aggressive else 1.0
+    minimum_agreement = 2 / 3 if aggressive else 1.0
     maximum_dispersion = 0.22 if aggressive else 0.14
     if agreement < minimum_agreement or dispersion > maximum_dispersion:
         return cache_result(None)

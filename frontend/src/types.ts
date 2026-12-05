@@ -29,7 +29,8 @@ export interface Signal {
   price: number;
   candle_at: string | null;
   indicators: Record<string, number | string>;
-  status: "pending" | "executed" | "expired" | "no_trade";
+  status: "pending" | "executed" | "expired" | "no_trade" | "failed";
+  error?: string | null;
   trade_id: string | null;
   broker?: "simulated" | "iqoption" | null;
   mode?: string | null;
@@ -110,27 +111,32 @@ export interface Stats {
   wins: number;
   losses: number;
   total: number;
+  neural_performance: {
+    wins: number;
+    losses: number;
+    draws: number;
+    samples: number;
+    win_rate: number;
+  };
   open_trades: number;
   equity_curve: number[];
   recent_trades: Trade[];
 }
 
-export interface AgentVote {
-  id: string;
-  nome: string;
-  voto: string | null;
-  forca: number;
-  motivo: string;
-}
-
-export interface AgentsStatus {
-  agents: { id: string; nome: string; descricao: string; peso: number }[];
+export interface NeuralScanStatus {
   scan: {
     at: string | null;
     candle_at: string | null;
     note: string;
     best: string | null;
-    pairs: { pair: string; direction: string | null; decisao: string; agentes?: AgentVote[] }[];
+    opened: string[];
+    pairs: {
+      pair: string;
+      direction: string | null;
+      confidence: number;
+      decisao: string;
+      indicators?: Record<string, unknown>;
+    }[];
   };
   broker_time: number;
   clock_source: string;
@@ -138,4 +144,5 @@ export interface AgentsStatus {
   next_candle_in: number;
   timeframe: string;
   entry_window_seconds: number;
+  max_entries_per_candle: number;
 }

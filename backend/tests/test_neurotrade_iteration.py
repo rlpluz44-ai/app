@@ -73,4 +73,4 @@ def test_train_and_fake_broker(client):
     train = client.post(f"{BASE_URL}/api/neural/train", timeout=20)
     assert train.status_code == 200 and isinstance(train.json()["started"], bool)
     broker = client.post(f"{BASE_URL}/api/broker/connect", json={"email": "TEST_fake@example.com", "password": "TEST_bad", "mode": "PRACTICE"}, timeout=60)
-    assert broker.status_code == 502
+    assert broker.status_code in (409, 401)

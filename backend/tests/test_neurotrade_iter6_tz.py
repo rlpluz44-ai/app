@@ -35,7 +35,7 @@ def _assert_all_aware(data):
 
 
 # Trades/signals/stats: every datetime must carry a timezone
-@pytest.mark.parametrize("ep", ["trades", "signals", "stats", "neural/status", "agents", "config"])
+@pytest.mark.parametrize("ep", ["trades", "signals", "stats", "neural/status", "neural/scan", "config"])
 def test_endpoint_200_and_tz_aware(s, ep):
     r = s.get(f"{BASE_URL}/api/{ep}", timeout=30)
     assert r.status_code == 200, r.text[:300]
@@ -59,8 +59,8 @@ def test_stats_structure(s):
     assert isinstance(d["equity_curve"], list)
 
 
-def test_agents_broker_time(s):
-    d = s.get(f"{BASE_URL}/api/agents", timeout=30).json()
+def test_neural_scan_broker_time(s):
+    d = s.get(f"{BASE_URL}/api/neural/scan", timeout=30).json()
     assert isinstance(d.get("broker_time"), (int, float))
     assert "scan" in d and "pairs" in d["scan"]
     import time
